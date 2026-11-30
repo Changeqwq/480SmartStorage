@@ -10,7 +10,7 @@
       <span class="eyebrow">LOAN #{{ '%04d'|format(loan['id']) }}</span>
       <h1>{{ loan['item_name'] }}</h1>
       <p>{{ loan['sku'] }} · {{ loan['storage_location'] }}</p>
-      <div class="credential-status"><span class="status-pill {{ 'overdue' if loan['status']=='checked_out' and loan['due_at'] and loan['due_at'] < now else loan['status'] }}">{% if loan['status']=='awaiting_dropoff' and is_manual %}Awaiting Manual Handoff{% elif loan['status']=='checked_out' and loan['due_at'] and loan['due_at'] < now %}Overdue{% else %}{{ loan['status'].replace('_',' ')|title }}{% endif %}</span></div>
+      <div class="credential-status"><span class="status-pill {{ 'cancelled' if loan['cancelled_at'] else 'overdue' if loan['status']=='checked_out' and loan['due_at'] and loan['due_at'] < now else loan['status'] }}">{% if loan['cancelled_at'] %}Cancelled{% elif loan['status']=='awaiting_dropoff' and is_manual %}Awaiting Manual Handoff{% elif loan['status']=='checked_out' and loan['due_at'] and loan['due_at'] < now %}Overdue{% else %}{{ loan['status'].replace('_',' ')|title }}{% endif %}</span></div>
 
       {% if is_manual %}
       <ol class="loan-steps" aria-label="Manual checkout progress">
@@ -49,16 +49,12 @@
       <div class="notice"><strong>Waiting for TA locker drop-off</strong><br>{% if is_staff %}Scan the TA-only drop-off QR at the locker, or select manual checkout below.{% else %}The pickup QR will appear after a TA scans their drop-off QR at the locker.{% endif %}</div>
       {% endif %}
 
-      {% if is_staff and loan['status']=='awaiting_dropoff' and not is_manual %}
-      <form class="dropoff-form" method="post" action="{{ url_for('inventory.select_manual_checkout', loan_id=loan['id']) }}">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button class="secondary-button" type="submit">Select manual checkout</button>
-      </form>
-      {% elif is_staff and loan['status']=='awaiting_dropoff' and is_manual %}
-      <form class="dropoff-form" method="post" action="{{ url_for('inventory.confirm_manual_handoff', loan_id=loan['id']) }}">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button class="primary-button" type="submit">Confirm manual drop-off</button>
-      </form>
+      {% if is_staff and loan['status']=='awaiting_dropoff' %}
+      <div class="fulfillment-actions">
+        {% if not is_manual %}<form method="post" action="{{ url_for('inventory.select_manual_checkout', loan_id=loan['id']) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="secondary-button" type="submit">Select manual checkout</button></form>
+        {% else %}<form method="post" action="{{ url_for('inventory.confirm_manual_handoff', loan_id=loan['id']) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="primary-button" type="submit">Confirm manual drop-off</button></form>{% endif %}
+        <form method="post" action="{{ url_for('inventory.cancel_checkout_request', loan_id=loan['id']) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="danger-button" type="submit">Cancel request</button></form>
+      </div>
       {% endif %}
     </div>
 
@@ -78,6 +74,8 @@
       <strong>Return QR code</strong>
       <code>R-{{ loan['item_id'] }}-{{ loan['user_id'] }}</code>
       <p>Scan this code at the locker when returning the complete quantity.</p>
+      {% elif loan['cancelled_at'] %}
+      <span class="qr-complete" aria-hidden="true">×</span><strong>Request cancelled</strong><p>The reserved quantity has been returned to inventory.</p>
       {% elif loan['status']=='returned' %}
       <span class="qr-complete" aria-hidden="true">✓</span><strong>Return complete</strong><p>The locker accepted the return and inventory was updated.</p>
       {% elif is_manual %}

@@ -12,9 +12,15 @@ Web app → Backend authorization → Locker gateway → Lock controller → Loc
 
 The web app generates three action-specific QR formats:
 
-- `D-ITEM_ID-STUDENT_ID-TA_ID` for TA locker drop-off (TA-only page)
-- `P-ITEM_ID-USER_ID` for pickup
-- `R-ITEM_ID-USER_ID` for return
+- `SS1-D-ORDER_ID-STUDENT_ID-TA_ID` for TA locker drop-off (TA-only page)
+- `SS1-P-ORDER_ID-STUDENT_ID` for pickup
+- `SS1-R-ORDER_ID-STUDENT_ID` for return
+
+`SS1` is the code format version. `ORDER_ID` identifies the server-side order,
+which contains its item IDs and quantities. One scan applies to all loan lines in
+that order. The backend checks that every line is at the expected stage before
+changing any of them. Keep `LOCKER_API_KEY` authentication on the gateway request;
+the QR contents alone do not authorize a locker action.
 
 The numeric User ID is an application identifier, not a Purdue identifier. A code
 contains no password, but it is predictable and must not be treated as a secret.
@@ -26,18 +32,19 @@ Duplicate scans do not repeat inventory changes.
 
 Manual checkout is a separate web workflow. The TA selects manual checkout and
 confirms the face-to-face handoff. It skips D and P scans, starts the seven-day loan,
-and still requires the student to use the R code for locker return.
+and still requires the student to use the order's R code for locker return.
 
 ```http
 POST /api/locker/scan
 X-Locker-Key: <LOCKER_API_KEY>
 Content-Type: application/json
 
-{"code":"P-3-12"}
+{"code":"SS1-P-4-12"}
 ```
 
-A successful response contains the loan ID and new status. Store a long random
-`LOCKER_API_KEY` outside source control and rotate it if the gateway is replaced.
+A successful response contains the first loan ID, the order ID, and the new status.
+Store a long random `LOCKER_API_KEY` outside source control and rotate it if the
+gateway is replaced.
 
 ## Proposed gateway contract
 

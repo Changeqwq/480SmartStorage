@@ -1,0 +1,13 @@
+{% extends 'base.html' %}
+{% block title %}Your cart{% endblock %}
+{% block content %}
+<main class="app-page">
+  <section class="page-heading"><div><span class="eyebrow">CHECKOUT</span><h1>Your cart.</h1><p>Choose the equipment for one checkout request. The locker will use one QR code for this order.</p></div><a class="secondary-button" href="{{ url_for('inventory.catalog') }}">Browse equipment</a></section>
+  {% if cart_items %}
+  <div class="table-wrap"><table><thead><tr><th>Item</th><th>Available</th><th>Quantity</th><th></th></tr></thead><tbody>
+    {% for row in cart_items %}<tr><td><strong>{{ row.item['name'] }}</strong><small>{{ row.item['sku'] }} · {{ row.item['storage_location'] }}</small></td><td>{{ row.item['quantity_available'] }}</td><td><form class="cart-quantity" method="post" action="{{ url_for('inventory.update_cart_item', item_id=row.item['id']) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><label class="sr-only" for="qty-{{ row.item['id'] }}">Quantity for {{ row.item['name'] }}</label><input id="qty-{{ row.item['id'] }}" name="quantity" type="number" min="1" max="{{ [row.item['quantity_available'],20]|min }}" value="{{ row.quantity }}"><button class="secondary-button" type="submit">Update</button></form></td><td><form method="post" action="{{ url_for('inventory.update_cart_item', item_id=row.item['id']) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="remove" value="1"><button class="text-button" type="submit">Remove</button></form></td></tr>{% endfor %}
+  </tbody></table></div>
+  <form class="form-actions" method="post" action="{{ url_for('inventory.request_cart_checkout') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><a class="secondary-button" href="{{ url_for('inventory.catalog') }}">Continue browsing</a><button class="primary-button" type="submit">Request checkout for {{ cart_items|length }} item{{ '' if cart_items|length == 1 else ' types' }}</button></form>
+  {% else %}<div class="empty-state"><h2>Your cart is empty</h2><p>Add equipment from the catalog, then request checkout for the whole order.</p><a class="primary-button" href="{{ url_for('inventory.catalog') }}">Browse equipment</a></div>{% endif %}
+</main>
+{% endblock %}

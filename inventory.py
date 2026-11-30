@@ -7,7 +7,7 @@ import secrets
 import sqlite3
 
 from flask import (Blueprint, abort, current_app, flash, g, jsonify, redirect,
-                   render_template, request, send_file, url_for)
+                   render_template, request, send_file, session, url_for)
 import qrcode
 
 
@@ -25,6 +25,11 @@ def iso(value):
 
 def _create_lending_tables(connection):
     connection.executescript('''
+        CREATE TABLE IF NOT EXISTS orders (
+            id INTEGER PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            created_at TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS loans (
             id INTEGER PRIMARY KEY,
             user_id INTEGER NOT NULL REFERENCES users(id),
@@ -41,7 +46,10 @@ def _create_lending_tables(connection):
             picked_up_at TEXT,
             due_at TEXT,
             returned_at TEXT,
-            pickup_token TEXT UNIQUE NOT NULL
+            pickup_token TEXT UNIQUE NOT NULL,
+            order_id INTEGER REFERENCES orders(id),
+            cancelled_at TEXT,
+            cancelled_by INTEGER REFERENCES users(id)
         );
         CREATE TABLE IF NOT EXISTS transactions (
             id INTEGER PRIMARY KEY,
@@ -101,6 +109,12 @@ def _ensure_lending_columns(connection):
         connection.execute('ALTER TABLE loans ADD COLUMN manual_selected_at TEXT')
     if 'dropoff_ta_id' not in columns:
         connection.execute('ALTER TABLE loans ADD COLUMN dropoff_ta_id INTEGER REFERENCES users(id)')
+    if 'order_id' not in columns:
+        connection.execute('ALTER TABLE loans ADD COLUMN order_id INTEGER REFERENCES orders(id)')
+    if 'cancelled_at' not in columns:
+        connection.execute('ALTER TABLE loans ADD COLUMN cancelled_at TEXT')
+    if 'cancelled_by' not in columns:
+        connection.execute('ALTER TABLE loans ADD COLUMN cancelled_by INTEGER REFERENCES users(id)')
 
 
 def init_inventory_schema(connection, seed_demo_data=True):
@@ -131,6 +145,7 @@ def init_inventory_schema(connection, seed_demo_data=True):
     connection.executescript('''
         CREATE INDEX IF NOT EXISTS idx_loans_user_status ON loans(user_id, status);
         CREATE INDEX IF NOT EXISTS idx_loans_due ON loans(status, due_at);
+        CREATE INDEX IF NOT EXISTS idx_loans_order ON loans(order_id, status);
         CREATE INDEX IF NOT EXISTS idx_transactions_created ON transactions(created_at);
     ''')
     if seed_demo_data and connection.execute('SELECT COUNT(*) FROM items').fetchone()[0] == 0:
@@ -177,40 +192,75 @@ def staff_required(view):
     return wrapper
 
 
+def group_order_rows(rows):
+    """Collapse item-level loan or transaction rows into their cart orders."""
+    grouped = {}
+    for row in rows:
+        keys = row.keys()
+        order_id = row['order_id'] if 'order_id' in keys else None
+        loan_id = row['loan_id'] if 'loan_id' in keys else row['id']
+        action = row['action'] if 'action' in keys else None
+        key = ('order', order_id, action) if order_id else ('loan', loan_id, action)
+        if key not in grouped:
+            grouped[key] = dict(row)
+            grouped[key]['order_id'] = order_id
+            grouped[key]['loan_id'] = loan_id
+            grouped[key]['items'] = []
+            grouped[key]['quantity'] = 0
+        item = {'item_name': row['item_name'], 'sku': row['sku'] if 'sku' in keys else '',
+                'quantity': row['quantity']}
+        if 'cancelled_at' in keys:
+            item['cancelled_at'] = row['cancelled_at']
+        grouped[key]['items'].append(item)
+        grouped[key]['quantity'] += row['quantity']
+    result = list(grouped.values())
+    for entry in result:
+        entry['item_count'] = len(entry['items'])
+        entry['summary'] = ', '.join(
+            f"{item['item_name']} × {item['quantity']}" for item in entry['items'])
+        if 'cancelled_at' in entry and all(item.get('cancelled_at') for item in entry['items']):
+            entry['status'] = 'cancelled'
+    return result
+
+
 def get_dashboard_data(connection, user):
     if user['role'] == 'ta':
+        pending_dropoffs = group_order_rows(connection.execute('''
+            SELECT l.*,i.name AS item_name,i.sku,i.storage_location,
+                   u.name AS user_name,u.id AS borrower_id
+            FROM loans l JOIN items i ON i.id=l.item_id
+            JOIN users u ON u.id=l.user_id
+            WHERE l.status='awaiting_dropoff' ORDER BY l.checked_out_at
+        ''').fetchall())
+        recent_transactions = group_order_rows(connection.execute('''
+            SELECT t.*,l.status,l.due_at,l.returned_at,l.cancelled_at,l.fulfillment_method,l.order_id,
+                   i.name AS item_name,i.sku,u.name AS user_name
+            FROM transactions t JOIN loans l ON l.id=t.loan_id
+            JOIN items i ON i.id=t.item_id JOIN users u ON u.id=t.user_id
+            ORDER BY t.created_at DESC
+        ''').fetchall())[:5]
         return {
             'active_items': connection.execute('SELECT COUNT(*) FROM items WHERE active=1').fetchone()[0],
             'units_out': connection.execute(
                 "SELECT COALESCE(SUM(quantity),0) FROM loans WHERE status!='returned'"
             ).fetchone()[0],
             'low_stock': connection.execute('SELECT COUNT(*) FROM items WHERE active=1 AND quantity_available<=low_stock_threshold').fetchone()[0],
-            'overdue': connection.execute("SELECT COUNT(*) FROM loans WHERE status='checked_out' AND due_at<?", (iso(utc_now()),)).fetchone()[0],
-            'pending_dropoffs': connection.execute('''
-                SELECT l.*,i.name AS item_name,i.sku,i.storage_location,
-                       u.name AS user_name,u.id AS borrower_id
-                FROM loans l JOIN items i ON i.id=l.item_id
-                JOIN users u ON u.id=l.user_id
-                WHERE l.status='awaiting_dropoff' ORDER BY l.checked_out_at
-            ''').fetchall(),
+            'overdue': connection.execute("SELECT COUNT(DISTINCT COALESCE(order_id,-id)) FROM loans WHERE status='checked_out' AND due_at<?", (iso(utc_now()),)).fetchone()[0],
+            'pending_dropoffs': pending_dropoffs,
             'ready_pickups': connection.execute(
-                "SELECT COUNT(*) FROM loans WHERE status='ready_for_pickup'"
+                "SELECT COUNT(DISTINCT COALESCE(order_id,-id)) FROM loans WHERE status='ready_for_pickup'"
             ).fetchone()[0],
-            'recent_transactions': connection.execute('''
-                SELECT t.*, i.name AS item_name, u.name AS user_name,l.fulfillment_method
-                FROM transactions t JOIN loans l ON l.id=t.loan_id
-                JOIN items i ON i.id=t.item_id JOIN users u ON u.id=t.user_id
-                ORDER BY t.created_at DESC LIMIT 5
-            ''').fetchall(),
+            'recent_transactions': recent_transactions,
         }
-    return {
-        'active_loans': connection.execute('''
+    active_loans = connection.execute('''
             SELECT l.*, i.name AS item_name, i.storage_location
             FROM loans l JOIN items i ON i.id=l.item_id
             WHERE l.user_id=? AND l.status!='returned'
             ORDER BY CASE l.status WHEN 'ready_for_pickup' THEN 0
                      WHEN 'awaiting_dropoff' THEN 1 ELSE 2 END, l.checked_out_at DESC
-        ''', (user['id'],)).fetchall(),
+        ''', (user['id'],)).fetchall()
+    return {
+        'active_loans': group_order_rows(active_loans),
         'recent_items': connection.execute('''
             SELECT * FROM items WHERE active=1 ORDER BY created_at DESC, name LIMIT 3
         ''').fetchall(),
@@ -261,8 +311,10 @@ def item_detail(item_id):
         SELECT MIN(due_at) FROM loans
         WHERE item_id=? AND status='checked_out' AND due_at IS NOT NULL
     ''', (item_id,)).fetchone()[0]
+    cart_data = session.get('cart', {})
+    cart_quantity = int(cart_data.get(str(item_id), 0)) if isinstance(cart_data, dict) else 0
     return render_template('item_detail.html', item=item, active_loan=active_loan,
-                           next_return=next_return)
+                           cart_quantity=cart_quantity, next_return=next_return)
 
 
 @inventory_bp.post('/items/<int:item_id>/checkout')
@@ -275,43 +327,124 @@ def checkout_item(item_id):
     if quantity < 1 or quantity > 20:
         flash('Choose a quantity between 1 and 20.', 'error')
         return redirect(url_for('inventory.item_detail', item_id=item_id))
+    item = g.db.execute('SELECT * FROM items WHERE id=? AND active=1', (item_id,)).fetchone()
+    if not item:
+        abort(404)
+    if quantity > item['quantity_available']:
+        flash('That quantity is not currently available.', 'error')
+        return redirect(url_for('inventory.item_detail', item_id=item_id))
+    existing = g.db.execute("SELECT id FROM loans WHERE user_id=? AND item_id=? AND status!='returned'",
+                            (g.user['id'], item_id)).fetchone()
+    if existing:
+        flash('You already have an active request for this item.', 'error')
+        return redirect(url_for('inventory.loan_detail', loan_id=existing['id']))
+    cart_data = session.get('cart', {})
+    if not isinstance(cart_data, dict):
+        cart_data = {}
+    cart_data[str(item_id)] = quantity
+    session['cart'] = cart_data
+    flash('Added to your cart. Review your items and request checkout when ready.', 'success')
+    return redirect(url_for('inventory.cart'), code=303)
+
+
+@inventory_bp.get('/cart')
+@login_required
+def cart():
+    cart_data = session.get('cart', {})
+    cart_items = []
+    if isinstance(cart_data, dict):
+        for raw_id, quantity in cart_data.items():
+            if str(raw_id).isdigit():
+                item = g.db.execute('SELECT * FROM items WHERE id=? AND active=1', (int(raw_id),)).fetchone()
+                if item:
+                    cart_items.append({'item': item, 'quantity': int(quantity)})
+    return render_template('cart.html', cart_items=cart_items)
+
+
+@inventory_bp.post('/cart/items/<int:item_id>')
+@login_required
+def update_cart_item(item_id):
+    cart_data = session.get('cart', {})
+    if not isinstance(cart_data, dict):
+        cart_data = {}
+    if request.form.get('remove') == '1':
+        cart_data.pop(str(item_id), None)
+    else:
+        try:
+            quantity = int(request.form.get('quantity', '0'))
+        except ValueError:
+            quantity = 0
+        item = g.db.execute('SELECT quantity_available FROM items WHERE id=? AND active=1', (item_id,)).fetchone()
+        if not item or quantity < 1 or quantity > min(20, item['quantity_available']):
+            flash('Choose a quantity that is currently available.', 'error')
+            return redirect(url_for('inventory.cart'))
+        cart_data[str(item_id)] = quantity
+    session['cart'] = cart_data
+    return redirect(url_for('inventory.cart'), code=303)
+
+
+@inventory_bp.post('/cart/request-checkout')
+@login_required
+def request_cart_checkout():
+    cart_data = session.get('cart', {})
+    if not isinstance(cart_data, dict) or not cart_data:
+        flash('Your cart is empty.', 'error')
+        return redirect(url_for('inventory.cart'))
     connection = g.db
     try:
         connection.execute('BEGIN IMMEDIATE')
-        item = connection.execute('SELECT * FROM items WHERE id=? AND active=1', (item_id,)).fetchone()
-        if not item:
-            connection.rollback()
-            abort(404)
-        if item['quantity_available'] < quantity:
-            connection.rollback()
-            flash('That quantity is no longer available. Refresh and try again.', 'error')
-            return redirect(url_for('inventory.item_detail', item_id=item_id))
-        existing = connection.execute('''
-            SELECT id FROM loans WHERE user_id=? AND item_id=? AND status!='returned'
-        ''', (g.user['id'], item_id)).fetchone()
-        if existing:
-            connection.rollback()
-            flash('You already have an active request for this item.', 'error')
-            return redirect(url_for('inventory.loan_detail', loan_id=existing['id']))
-        now = utc_now()
-        token = secrets.token_urlsafe(24)
-        cursor = connection.execute('''
-            INSERT INTO loans(user_id,item_id,quantity,status,checked_out_at,due_at,pickup_token)
-            VALUES (?,?,?,'awaiting_dropoff',?,NULL,?)
-        ''', (g.user['id'], item_id, quantity, iso(now), token))
-        loan_id = cursor.lastrowid
-        connection.execute('UPDATE items SET quantity_available=quantity_available-? WHERE id=?',
-                           (quantity, item_id))
-        connection.execute('''
-            INSERT INTO transactions(loan_id,user_id,item_id,action,quantity,created_at)
-            VALUES (?,?,?,'checkout',?,?)
-        ''', (loan_id, g.user['id'], item_id, quantity, iso(now)))
+        normalized = []
+        for raw_id, raw_quantity in cart_data.items():
+            if not str(raw_id).isdigit():
+                raise ValueError
+            item_id, quantity = int(raw_id), int(raw_quantity)
+            item = connection.execute('SELECT * FROM items WHERE id=? AND active=1', (item_id,)).fetchone()
+            active_loan = connection.execute("SELECT 1 FROM loans WHERE user_id=? AND item_id=? AND status!='returned'",
+                                             (g.user['id'], item_id)).fetchone()
+            if not item or quantity < 1 or quantity > 20 or quantity > item['quantity_available'] or active_loan:
+                raise ValueError
+            normalized.append((item, quantity))
+        now = iso(utc_now())
+        order_id = connection.execute('INSERT INTO orders(user_id,created_at) VALUES (?,?)',
+                                      (g.user['id'], now)).lastrowid
+        for item, quantity in normalized:
+            loan_id = connection.execute('''
+                INSERT INTO loans(user_id,item_id,quantity,status,checked_out_at,due_at,pickup_token,order_id)
+                VALUES (?,?,?,'awaiting_dropoff',?,NULL,?,?)
+            ''', (g.user['id'], item['id'], quantity, now, secrets.token_urlsafe(24), order_id)).lastrowid
+            connection.execute('UPDATE items SET quantity_available=quantity_available-? WHERE id=?',
+                               (quantity, item['id']))
+            connection.execute('''INSERT INTO transactions(loan_id,user_id,item_id,action,quantity,created_at)
+                                  VALUES (?,?,?,'checkout',?,?)''',
+                               (loan_id, g.user['id'], item['id'], quantity, now))
         connection.commit()
-    except sqlite3.Error:
+    except (sqlite3.Error, ValueError):
         connection.rollback()
-        raise
-    flash('Checkout requested. A TA will prepare a locker drop-off or a manual handoff.', 'success')
-    return redirect(url_for('inventory.loan_detail', loan_id=loan_id), code=303)
+        flash('Your cart could not be checked out. Review item availability and any active requests, then try again.', 'error')
+        return redirect(url_for('inventory.cart'))
+    session['cart'] = {}
+    flash('Order requested. A TA will prepare your items for pickup.', 'success')
+    return redirect(url_for('inventory.order_detail', order_id=order_id), code=303)
+
+
+def permitted_order(order_id):
+    order = g.db.execute('SELECT * FROM orders WHERE id=?', (order_id,)).fetchone()
+    if not order:
+        abort(404)
+    if order['user_id'] != g.user['id'] and g.user['role'] != 'ta':
+        abort(403)
+    items = g.db.execute('''SELECT l.*,i.name AS item_name,i.sku,i.storage_location
+                            FROM loans l JOIN items i ON i.id=l.item_id
+                            WHERE l.order_id=? ORDER BY i.name''', (order_id,)).fetchall()
+    return order, items
+
+
+@inventory_bp.get('/orders/<int:order_id>')
+@login_required
+def order_detail(order_id):
+    order, items = permitted_order(order_id)
+    return render_template('order_detail.html', order=order, items=items,
+                           now=iso(utc_now()), is_staff=g.user['role'] == 'ta')
 
 
 @inventory_bp.get('/loans')
@@ -322,7 +455,31 @@ def loans():
         FROM loans l JOIN items i ON i.id=l.item_id
         WHERE l.user_id=? ORDER BY l.checked_out_at DESC
     ''', (g.user['id'],)).fetchall()
-    return render_template('loans.html', loans=records, now=iso(utc_now()))
+    grouped = {}
+    for record in records:
+        key = ('order', record['order_id']) if record['order_id'] else ('loan', record['id'])
+        if key not in grouped:
+            grouped[key] = {
+                'order_id': record['order_id'], 'loan_id': record['id'],
+                'checked_out_at': record['checked_out_at'], 'items': [],
+            }
+        grouped[key]['items'].append(record)
+    entries = []
+    for group in grouped.values():
+        items = group['items']
+        statuses = {item['status'] for item in items}
+        group['item_count'] = len(items)
+        group['quantity'] = sum(item['quantity'] for item in items)
+        group['status'] = ('cancelled' if all(item['cancelled_at'] for item in items)
+                           else next(iter(statuses)) if len(statuses) == 1 else 'in_progress')
+        group['due_at'] = next((item['due_at'] for item in items if item['due_at']), None)
+        group['cancelled_at'] = next((item['cancelled_at'] for item in items if item['cancelled_at']), None)
+        group['returned_at'] = next((item['returned_at'] for item in items if item['returned_at']), None) \
+            if group['status'] == 'returned' else None
+        group['summary'] = ', '.join(item['item_name'] for item in items)
+        entries.append(group)
+    entries.sort(key=lambda entry: entry['checked_out_at'], reverse=True)
+    return render_template('loans.html', loans=entries, now=iso(utc_now()))
 
 
 def permitted_loan(loan_id):
@@ -344,7 +501,10 @@ def permitted_loan(loan_id):
 @inventory_bp.get('/loans/<int:loan_id>')
 @login_required
 def loan_detail(loan_id):
-    return render_template('loan_detail.html', loan=permitted_loan(loan_id), now=iso(utc_now()))
+    loan = permitted_loan(loan_id)
+    if loan['order_id']:
+        return redirect(url_for('inventory.order_detail', order_id=loan['order_id']))
+    return render_template('loan_detail.html', loan=loan, now=iso(utc_now()))
 
 
 def locker_code(action, item_id, user_id, ta_id=None):
@@ -376,6 +536,12 @@ def _qr_response(payload, filename):
 @login_required
 def pickup_qr(loan_id):
     loan = permitted_loan(loan_id)
+    if loan['order_id']:
+        order, items = permitted_order(loan['order_id'])
+        if not items or any(item['status'] != 'ready_for_pickup' for item in items):
+            abort(409, description='The order pickup QR becomes available after every item is ready.')
+        code = f"SS1-P-{order['id']}-{order['user_id']}"
+        return _qr_response(code, f"smartstorage-order-{order['id']}-pickup.png")
     if loan['status'] != 'ready_for_pickup':
         abort(409, description='The pickup QR becomes available after TA drop-off confirmation.')
     code = locker_code('P', loan['item_id'], loan['user_id'])
@@ -386,6 +552,12 @@ def pickup_qr(loan_id):
 @staff_required
 def dropoff_qr(loan_id):
     loan = permitted_loan(loan_id)
+    if loan['order_id']:
+        order, items = permitted_order(loan['order_id'])
+        if not items or any(item['status'] != 'awaiting_dropoff' or item['fulfillment_method'] != 'locker' for item in items):
+            abort(409, description='The order drop-off QR is available while every item is awaiting locker drop-off.')
+        code = f"SS1-D-{order['id']}-{order['user_id']}-{g.user['id']}"
+        return _qr_response(code, f"smartstorage-order-{order['id']}-dropoff.png")
     if loan['status'] != 'awaiting_dropoff' or loan['fulfillment_method'] != 'locker':
         abort(409, description='The TA drop-off QR is only available for a pending locker drop-off.')
     code = locker_code('D', loan['item_id'], loan['user_id'], g.user['id'])
@@ -396,6 +568,12 @@ def dropoff_qr(loan_id):
 @login_required
 def return_qr(loan_id):
     loan = permitted_loan(loan_id)
+    if loan['order_id']:
+        order, items = permitted_order(loan['order_id'])
+        if not items or any(item['status'] != 'checked_out' for item in items):
+            abort(409, description='The order return QR becomes available after every item is picked up.')
+        code = f"SS1-R-{order['id']}-{order['user_id']}"
+        return _qr_response(code, f"smartstorage-order-{order['id']}-return.png")
     if loan['status'] != 'checked_out':
         abort(409, description='The return QR is available after the item is picked up.')
     code = locker_code('R', loan['item_id'], loan['user_id'])
@@ -404,6 +582,51 @@ def return_qr(loan_id):
 
 def process_locker_scan(connection, code):
     """Apply one authenticated locker scan and return the updated loan."""
+    order_match = re.fullmatch(r'SS1-([DPR])-(\d+)-(\d+)(?:-(\d+))?', (code or '').strip().upper())
+    if order_match:
+        action, order_id, user_id = order_match.group(1), int(order_match.group(2)), int(order_match.group(3))
+        ta_id = int(order_match.group(4)) if order_match.group(4) else None
+        if (action == 'D') != (ta_id is not None):
+            raise ValueError('Order drop-off codes require a TA ID; pickup and return codes do not.')
+        try:
+            connection.execute('BEGIN IMMEDIATE')
+            if action == 'D' and not connection.execute(
+                    "SELECT 1 FROM users WHERE id=? AND role='ta' AND active=1", (ta_id,)).fetchone():
+                connection.rollback()
+                raise ValueError('The drop-off code does not identify an active TA account.')
+            required, updated = {
+                'D': ('awaiting_dropoff', 'ready_for_pickup'),
+                'P': ('ready_for_pickup', 'checked_out'),
+                'R': ('checked_out', 'returned'),
+            }[action]
+            loans = connection.execute('''SELECT * FROM loans WHERE order_id=? AND user_id=? ORDER BY id''',
+                                       (order_id, user_id)).fetchall()
+            if not loans or any(loan['status'] != required or
+                                (action == 'D' and loan['fulfillment_method'] != 'locker') for loan in loans):
+                connection.rollback()
+                raise ValueError('The order is not at the required stage for this scan.')
+            now_value, now = utc_now(), iso(utc_now())
+            for loan in loans:
+                if action == 'D':
+                    connection.execute("UPDATE loans SET status=?,dropoff_confirmed_at=?,dropoff_ta_id=? WHERE id=?",
+                                       (updated, now, ta_id, loan['id']))
+                elif action == 'P':
+                    connection.execute("UPDATE loans SET status=?,picked_up_at=?,due_at=? WHERE id=?",
+                                       (updated, now, iso(now_value + timedelta(days=7)), loan['id']))
+                else:
+                    connection.execute("UPDATE loans SET status=?,returned_at=? WHERE id=?",
+                                       (updated, now, loan['id']))
+                    connection.execute('UPDATE items SET quantity_available=quantity_available+? WHERE id=?',
+                                       (loan['quantity'], loan['item_id']))
+                transaction_action = {'D': 'dropoff', 'P': 'pickup', 'R': 'return'}[action]
+                connection.execute('''INSERT INTO transactions(loan_id,user_id,item_id,action,quantity,created_at)
+                                      VALUES (?,?,?,?,?,?)''',
+                                   (loan['id'], user_id, loan['item_id'], transaction_action, loan['quantity'], now))
+            connection.commit()
+        except sqlite3.Error:
+            connection.rollback()
+            raise
+        return connection.execute('SELECT * FROM loans WHERE order_id=? ORDER BY id LIMIT 1', (order_id,)).fetchone()
     match = re.fullmatch(r'([DPR])-(\d+)-(\d+)(?:-(\d+))?', (code or '').strip().upper())
     if not match:
         raise ValueError('Use D-ITEM_ID-STUDENT_ID-TA_ID, P-ITEM_ID-USER_ID, or R-ITEM_ID-USER_ID.')
@@ -483,7 +706,7 @@ def locker_scan():
         loan = process_locker_scan(g.db, payload.get('code', ''))
     except ValueError as error:
         return jsonify(error=str(error)), 409
-    return jsonify(loan_id=loan['id'], status=loan['status'])
+    return jsonify(loan_id=loan['id'], order_id=loan['order_id'], status=loan['status'])
 
 
 @inventory_bp.post('/admin/loans/<int:loan_id>/select-manual-checkout')
@@ -496,20 +719,51 @@ def select_manual_checkout(loan_id):
         if not loan:
             connection.rollback()
             abort(404)
-        if loan['status'] != 'awaiting_dropoff' or loan['fulfillment_method'] != 'locker':
+        order_loans = (connection.execute('SELECT * FROM loans WHERE order_id=?', (loan['order_id'],)).fetchall()
+                       if loan['order_id'] else [loan])
+        if any(row['status'] != 'awaiting_dropoff' or row['fulfillment_method'] != 'locker' for row in order_loans):
             connection.rollback()
             flash('This checkout can no longer switch to a manual handoff.', 'error')
             return redirect(url_for('inventory.loan_detail', loan_id=loan_id))
         now = iso(utc_now())
-        connection.execute('''
-            UPDATE loans SET fulfillment_method='manual',manual_selected_at=? WHERE id=?
-        ''', (now, loan_id))
+        connection.executemany("UPDATE loans SET fulfillment_method='manual',manual_selected_at=? WHERE id=?",
+                               [(now, row['id']) for row in order_loans])
         connection.commit()
     except sqlite3.Error:
         connection.rollback()
         raise
     flash('Manual checkout selected. Confirm the face-to-face handoff when the student receives the item.',
           'success')
+    return redirect(url_for('inventory.loan_detail', loan_id=loan_id), code=303)
+
+
+@inventory_bp.post('/admin/loans/<int:loan_id>/cancel')
+@staff_required
+def cancel_checkout_request(loan_id):
+    connection = g.db
+    try:
+        connection.execute('BEGIN IMMEDIATE')
+        loan = connection.execute('SELECT * FROM loans WHERE id=?', (loan_id,)).fetchone()
+        if not loan:
+            connection.rollback()
+            abort(404)
+        order_loans = (connection.execute('SELECT * FROM loans WHERE order_id=?', (loan['order_id'],)).fetchall()
+                       if loan['order_id'] else [loan])
+        if any(row['status'] != 'awaiting_dropoff' or row['cancelled_at'] for row in order_loans):
+            connection.rollback()
+            flash('Only a request that is still waiting for TA handoff can be cancelled.', 'error')
+            return redirect(url_for('inventory.loan_detail', loan_id=loan_id))
+        now = iso(utc_now())
+        for order_loan in order_loans:
+            connection.execute('UPDATE items SET quantity_available=quantity_available+? WHERE id=?',
+                               (order_loan['quantity'], order_loan['item_id']))
+            connection.execute('''UPDATE loans SET status='returned',cancelled_at=?,cancelled_by=?
+                                  WHERE id=?''', (now, g.user['id'], order_loan['id']))
+        connection.commit()
+    except sqlite3.Error:
+        connection.rollback()
+        raise
+    flash('Checkout request cancelled and reserved inventory restored.', 'success')
     return redirect(url_for('inventory.loan_detail', loan_id=loan_id), code=303)
 
 
@@ -523,20 +777,23 @@ def confirm_manual_handoff(loan_id):
         if not loan:
             connection.rollback()
             abort(404)
-        if loan['status'] != 'awaiting_dropoff' or loan['fulfillment_method'] != 'manual':
+        order_loans = (connection.execute('SELECT * FROM loans WHERE order_id=?', (loan['order_id'],)).fetchall()
+                       if loan['order_id'] else [loan])
+        if any(row['status'] != 'awaiting_dropoff' or row['fulfillment_method'] != 'manual' for row in order_loans):
             connection.rollback()
             flash('This checkout is not waiting for a manual handoff.', 'error')
             return redirect(url_for('inventory.loan_detail', loan_id=loan_id))
         now_value = utc_now()
         now = iso(now_value)
-        connection.execute('''
-            UPDATE loans SET status='checked_out',dropoff_confirmed_at=?,dropoff_ta_id=?,
-                picked_up_at=?,due_at=? WHERE id=?
-        ''', (now, g.user['id'], now, iso(now_value + timedelta(days=7)), loan_id))
-        connection.execute('''
-            INSERT INTO transactions(loan_id,user_id,item_id,action,quantity,created_at)
-            VALUES (?,?,?,'dropoff',?,?)
-        ''', (loan_id, loan['user_id'], loan['item_id'], loan['quantity'], now))
+        for order_loan in order_loans:
+            connection.execute('''
+                UPDATE loans SET status='checked_out',dropoff_confirmed_at=?,dropoff_ta_id=?,
+                    picked_up_at=?,due_at=? WHERE id=?
+            ''', (now, g.user['id'], now, iso(now_value + timedelta(days=7)), order_loan['id']))
+            connection.execute('''
+                INSERT INTO transactions(loan_id,user_id,item_id,action,quantity,created_at)
+                VALUES (?,?,?,'dropoff',?,?)
+            ''', (order_loan['id'], order_loan['user_id'], order_loan['item_id'], order_loan['quantity'], now))
         connection.commit()
     except sqlite3.Error:
         connection.rollback()
@@ -672,13 +929,14 @@ def admin_transactions():
     else:
         date_to = ''
     transactions = g.db.execute(f'''
-        SELECT t.*,l.status,l.due_at,l.returned_at,l.fulfillment_method,
+        SELECT t.*,l.status,l.due_at,l.returned_at,l.cancelled_at,l.fulfillment_method,l.order_id,
                i.name AS item_name,i.sku,
                u.name AS user_name,u.principal
         FROM transactions t JOIN loans l ON l.id=t.loan_id
         JOIN items i ON i.id=t.item_id JOIN users u ON u.id=t.user_id
-        WHERE {' AND '.join(clauses)} ORDER BY t.created_at DESC LIMIT 250
+        WHERE {' AND '.join(clauses)} ORDER BY t.created_at DESC
     ''', parameters).fetchall()
+    transactions = group_order_rows(transactions)[:250]
     return render_template('admin/transactions.html', transactions=transactions,
                            action=action, query=query, date_from=date_from, date_to=date_to)
 
@@ -695,6 +953,7 @@ def admin_alerts():
         FROM loans l JOIN items i ON i.id=l.item_id JOIN users u ON u.id=l.user_id
         WHERE l.status='checked_out' AND l.due_at<? ORDER BY l.due_at
     ''', (iso(utc_now()),)).fetchall()
+    overdue = group_order_rows(overdue)
     return render_template('admin/alerts.html', low_stock=low_stock, overdue=overdue,
                            now=iso(utc_now()))
 
@@ -703,7 +962,8 @@ def admin_alerts():
 @staff_required
 def admin_users():
     users = g.db.execute('''
-        SELECT u.*,COUNT(CASE WHEN l.status!='returned' THEN 1 END) AS active_loans
+        SELECT u.*,COUNT(DISTINCT CASE WHEN l.status!='returned'
+                    THEN COALESCE(l.order_id,-l.id) END) AS active_orders
         FROM users u LEFT JOIN loans l ON l.user_id=u.id
         GROUP BY u.id ORDER BY u.active DESC,u.name
     ''').fetchall()

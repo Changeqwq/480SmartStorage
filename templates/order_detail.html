@@ -1,0 +1,31 @@
+{% extends 'base.html' %}
+{% block title %}Order #{{ order['id'] }}{% endblock %}
+{% block content %}
+{% set statuses = items|map(attribute='status')|list %}
+<main class="app-page narrow-page">
+  <a class="back-link" href="{{ url_for('inventory.admin_dashboard') if is_staff else url_for('inventory.loans') }}">← Back to activity</a>
+  <section class="credential-card">
+    <div class="credential-copy"><span class="eyebrow">ORDER #{{ '%04d'|format(order['id']) }}</span><h1>Order details.</h1><p>One order contains {{ items|length }} item type{{ '' if items|length == 1 else 's' }}. Each item keeps its own quantity and loan record.</p>
+      <div class="order-items">{% for item in items %}<article>
+        <strong>{{ item['item_name'] }}</strong><small>{{ item['sku'] }} · Qty {{ item['quantity'] }} · {{ item['storage_location'] }}</small>
+        <span class="status-pill {{ 'cancelled' if item['cancelled_at'] else item['status'] }}">{{ 'Cancelled' if item['cancelled_at'] else item['status'].replace('_',' ')|title }}</span>
+        {% if is_staff and loop.first and statuses|unique|list == ['awaiting_dropoff'] %}<div class="fulfillment-actions">
+          {% if item['fulfillment_method']=='locker' %}<form method="post" action="{{ url_for('inventory.select_manual_checkout', loan_id=item['id']) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="secondary-button" type="submit">Select manual checkout</button></form>
+          {% else %}<form method="post" action="{{ url_for('inventory.confirm_manual_handoff', loan_id=item['id']) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="primary-button" type="submit">Confirm manual handoff</button></form>{% endif %}
+          <form method="post" action="{{ url_for('inventory.cancel_checkout_request', loan_id=item['id']) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="danger-button" type="submit">Cancel order</button></form>
+        </div>{% endif %}
+      </article>{% endfor %}</div>
+      {% if statuses and statuses|unique|list|length > 1 %}<div class="notice">Items in this order are at different stages. The order QR becomes available when all items reach the same stage.</div>{% endif %}
+    </div>
+    <div class="qr-panel">
+      {% if items and is_staff and statuses|unique|list == ['awaiting_dropoff'] and items|selectattr('fulfillment_method','equalto','locker')|list|length == items|length %}<img src="{{ url_for('inventory.dropoff_qr', loan_id=items[0]['id']) }}" alt="Order drop-off QR code"><strong>TA order drop-off QR</strong><code>SS1-D-{{ order['id'] }}-{{ order['user_id'] }}-{{ g.user['id'] }}</code><p>Scan once to record the drop-off for every item in this order.</p>
+      {% elif items and statuses|unique|list == ['ready_for_pickup'] %}<img src="{{ url_for('inventory.pickup_qr', loan_id=items[0]['id']) }}" alt="Order pickup QR code"><strong>Order pickup QR</strong><code>SS1-P-{{ order['id'] }}-{{ order['user_id'] }}</code><p>Scan once to pick up every item. The seven-day loan starts at this scan.</p>
+      {% elif items and statuses|unique|list == ['checked_out'] %}<img src="{{ url_for('inventory.return_qr', loan_id=items[0]['id']) }}" alt="Order return QR code"><strong>Order return QR</strong><code>SS1-R-{{ order['id'] }}-{{ order['user_id'] }}</code><p>Scan once to return every item in this order.</p>
+      {% elif items and items|selectattr('cancelled_at')|list|length == items|length %}<span class="qr-complete" aria-hidden="true">×</span><strong>Order cancelled</strong><p>The request was cancelled and its reserved quantities were returned to inventory.</p>
+      {% elif statuses and statuses|unique|list == ['returned'] %}<span class="qr-complete" aria-hidden="true">✓</span><strong>Order returned</strong><p>All items were returned.</p>
+      {% elif statuses and statuses|unique|list == ['awaiting_dropoff'] and items|selectattr('fulfillment_method','equalto','manual')|list|length == items|length %}<span class="qr-waiting" aria-hidden="true">↔</span><strong>Manual handoff</strong><p>Give the complete order to the student, then confirm the order handoff above.</p>
+      {% else %}<span class="qr-waiting" aria-hidden="true">…</span><strong>Order QR pending</strong><p>The code appears when all items are at the same locker stage.</p>{% endif %}
+    </div>
+  </section>
+</main>
+{% endblock %}

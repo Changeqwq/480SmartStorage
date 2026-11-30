@@ -6,11 +6,16 @@ student equipment browsing and lending, QR pickup credentials, inventory updates
 transaction history, and a TA/Admin workspace. An optional Purdue SAML SSO module
 remains available for future integration after campus approval.
 
-Each account receives a unique numeric User ID from the database. TA-only locker
-drop-off codes use `D-ITEM_ID-STUDENT_ID-TA_ID`; student codes use
-`P-ITEM_ID-USER_ID` for pickup and `R-ITEM_ID-USER_ID` for return. The alternative
+Each account receives a unique numeric User ID from the database. Students add
+equipment to a cart and submit one checkout request for an order. The database
+keeps a separate loan line for each item and quantity, while the locker uses one
+order QR per stage: `SS1-D-ORDER_ID-STUDENT_ID-TA_ID` for TA drop-off,
+`SS1-P-ORDER_ID-STUDENT_ID` for pickup, and `SS1-R-ORDER_ID-STUDENT_ID` for
+return. `SS1` versions the format; the order ID points to every item and quantity
+in the database, so they do not need to be encoded into the QR. The alternative
 manual checkout path records a face-to-face handoff without drop-off or pickup
-scans. Both paths require the student to return the item through the locker.
+scans. Both fulfillment paths support the complete order and require the student
+to return it through the locker.
 
 ## Current status
 
@@ -111,15 +116,16 @@ Sign out and sign in again. The same command with `student` removes staff access
 
 Checkout and return operations use immediate database transactions so concurrent
 requests cannot silently create negative inventory or double-return an item.
-QR codes contain the requested action and application IDs; a TA drop-off code also
-contains the logged-in TA ID. They never contain a password. The code alone is not
-authorization: the locker gateway must authenticate with `LOCKER_API_KEY`, and the
-backend verifies loan state plus the active TA role before accepting an action.
+QR codes contain the requested action and order/student IDs; a TA drop-off code
+also contains the logged-in TA ID. They never contain a password. The code alone
+is not authorization: the locker gateway must authenticate with `LOCKER_API_KEY`,
+and the backend verifies every loan state in the order plus the active TA role
+before accepting an action.
 
 ## Test the locker QR workflow
 
 A phone camera or ordinary QR scanner only decodes the QR image into text such as
-`P-3-12`. It does not contact SmartStorage or change the loan. Until physical locker
+`SS1-P-4-12`. It does not contact SmartStorage or change the order. Until physical locker
 hardware is connected, use PowerShell or Postman to simulate the locker gateway
 sending that scanned code to the backend.
 
@@ -145,14 +151,15 @@ simulator reads it automatically. Always enter the exact code printed under the 
 ### Locker fulfillment test
 
 1. A student requests checkout.
-2. A TA opens the loan. Only the TA sees `D-ITEM_ID-STUDENT_ID-TA_ID`.
+2. A TA opens the order. Only the TA sees `SS1-D-ORDER_ID-STUDENT_ID-TA_ID`.
 3. Double-click `Run-Locker-Scan.cmd` and enter the D code. A successful scan
    verifies the active TA, confirms drop-off, and changes the loan to
    **Ready for pickup**.
-4. The student opens the loan and sees `P-ITEM_ID-USER_ID`. Run the simulator with
-   that P code. The status becomes **Checked out** and the seven-day loan begins.
-5. The student sees `R-ITEM_ID-USER_ID`. Run the simulator with that R code. The
-   status becomes **Returned** and inventory increases once.
+4. The student opens the order and sees `SS1-P-ORDER_ID-STUDENT_ID`. Run the
+   simulator with that P code. All items become **Checked out** and the seven-day
+   loans begin.
+5. The student sees `SS1-R-ORDER_ID-STUDENT_ID`. Run the simulator with that R code.
+   All items become **Returned** and inventory is restored for every order line.
 
 ### Manual checkout test
 
@@ -161,7 +168,7 @@ simulator reads it automatically. Always enter the exact code printed under the 
 3. After physically giving the item to the student, the TA clicks
    **Confirm manual drop-off**. No D or P scan is used.
 4. The loan immediately becomes **Checked out**, the seven-day loan begins, and the
-   student receives the normal R code for locker return.
+   student receives the order R code for locker return.
 
 Repeating any completed scan produces a `409` response and does not repeat the
 inventory change. A phone camera only decodes the text; use the simulator to submit

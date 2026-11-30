@@ -14,6 +14,7 @@
     <nav class="main-nav" aria-label="Primary navigation">
       <a href="{{ url_for('dashboard') }}">Dashboard</a>
       <a href="{{ url_for('inventory.catalog') }}">Browse</a>
+      <a href="{{ url_for('inventory.cart') }}">Cart{% if cart_count %} ({{ cart_count }}){% endif %}</a>
       <a href="{{ url_for('inventory.loans') }}">My loans</a>
       {% if g.user['role'] == 'ta' %}<a href="{{ url_for('inventory.admin_dashboard') }}">Admin</a>{% endif %}
     </nav>

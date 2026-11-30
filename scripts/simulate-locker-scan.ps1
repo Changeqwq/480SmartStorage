@@ -29,12 +29,12 @@ if ([string]::IsNullOrWhiteSpace($lockerKey)) {
 }
 
 if ([string]::IsNullOrWhiteSpace($Code)) {
-    $Code = Read-Host "Enter the exact code printed below the pickup or return QR"
+    $Code = Read-Host "Enter the exact code printed below the order QR"
 }
 
 $Code = $Code.Trim().ToUpperInvariant()
-if ($Code -notmatch '^(D-\d+-\d+-\d+|[PR]-\d+-\d+)$') {
-    Write-Host "Invalid code. Use D-ITEM_ID-STUDENT_ID-TA_ID, P-ITEM_ID-USER_ID, or R-ITEM_ID-USER_ID." -ForegroundColor Red
+if ($Code -notmatch '^(SS1-[DPR]-\d+-\d+(?:-\d+)?|D-\d+-\d+-\d+|[PR]-\d+-\d+)$') {
+    Write-Host "Invalid code. Use SS1-D-ORDER_ID-STUDENT_ID-TA_ID, SS1-P-ORDER_ID-STUDENT_ID, or SS1-R-ORDER_ID-STUDENT_ID." -ForegroundColor Red
     exit 1
 }
 
@@ -50,9 +50,10 @@ try {
         -Body $body
 
     Write-Host "Scan accepted." -ForegroundColor Green
+    if ($result.order_id) { Write-Host "Order ID: $($result.order_id)" }
     Write-Host "Loan ID: $($result.loan_id)"
     Write-Host "New status: $($result.status)"
-    Write-Host "Refresh the loan page to continue the workflow."
+    Write-Host "Refresh the order page to continue the workflow."
 }
 catch {
     $message = $_.ErrorDetails.Message

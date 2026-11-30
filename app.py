@@ -173,7 +173,8 @@ def create_app(test_config=None):
     @app.context_processor
     def context():
         return dict(sso_ready=bool(saml_settings), local_auth_enabled=app.config['LOCAL_AUTH_ENABLED'],
-                    csrf_token=g.auth_session['csrf'] if g.auth_session else '')
+                    csrf_token=g.auth_session['csrf'] if g.auth_session else '',
+                    cart_count=sum(session.get('cart', {}).values()) if isinstance(session.get('cart', {}), dict) else 0)
 
     def protected(view):
         @wraps(view)
