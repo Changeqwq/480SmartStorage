@@ -58,10 +58,14 @@ class InventoryWorkflowTests(unittest.TestCase):
         response = self.client.post(f"/items/{item['id']}/checkout",
                                     data={'csrf_token': self.csrf(f"/items/{item['id']}"), 'quantity': '2'})
         self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers['Location'], '/cart')
+        response = self.client.post('/cart/request-checkout',
+                                    data={'csrf_token': self.csrf('/cart')})
         loan_url = response.headers['Location']
-        loan_id = int(loan_url.rsplit('/', 1)[1])
+        order_id = int(loan_url.rsplit('/', 1)[1])
         with closing(sqlite3.connect(self.database)) as connection:
             connection.row_factory = sqlite3.Row
+            loan_id = connection.execute('SELECT id FROM loans WHERE order_id=?', (order_id,)).fetchone()[0]
             available = connection.execute('SELECT quantity_available FROM items WHERE id=?',
                                            (item['id'],)).fetchone()[0]
             self.assertEqual(available, item['quantity_available'] - 2)
@@ -74,7 +78,7 @@ class InventoryWorkflowTests(unittest.TestCase):
         self.assertEqual(self.client.get(f'/loans/{loan_id}/pickup-qr.png').status_code, 409)
         self.assertEqual(self.client.get(f'/loans/{loan_id}/dropoff-qr.png').status_code, 403)
         student_page = self.client.get(loan_url).data
-        self.assertNotIn(b'TA-only drop-off QR', student_page)
+        self.assertNotIn(b'TA order drop-off QR', student_page)
 
         self.logout()
         self.register_and_login('staff', 'Staff User')
@@ -91,13 +95,13 @@ class InventoryWorkflowTests(unittest.TestCase):
         dropoff_qr = self.client.get(f'/loans/{loan_id}/dropoff-qr.png')
         self.assertEqual(dropoff_qr.status_code, 200)
         self.assertEqual(dropoff_qr.headers['X-SmartStorage-Code'],
-                         f"D-{item['id']}-{user_id}-{staff_id}")
+                         f"SS1-D-{order_id}-{user_id}-{staff_id}")
         invalid_ta = self.client.post('/api/locker/scan',
-            json={'code': f"D-{item['id']}-{user_id}-{user_id}"},
+            json={'code': f"SS1-D-{order_id}-{user_id}-{user_id}"},
             headers={'X-Locker-Key': 'locker-test-key'})
         self.assertEqual(invalid_ta.status_code, 409)
         dropoff = self.client.post('/api/locker/scan',
-            json={'code': f"D-{item['id']}-{user_id}-{staff_id}"},
+            json={'code': f"SS1-D-{order_id}-{user_id}-{staff_id}"},
             headers={'X-Locker-Key': 'locker-test-key'})
         self.assertEqual(dropoff.status_code, 200)
         self.assertEqual(dropoff.json['status'], 'ready_for_pickup')
@@ -108,23 +112,23 @@ class InventoryWorkflowTests(unittest.TestCase):
                          'username': 'student', 'password': 'prototype-123'})
         pickup_qr = self.client.get(f'/loans/{loan_id}/pickup-qr.png')
         self.assertEqual(pickup_qr.status_code, 200)
-        self.assertEqual(pickup_qr.headers['X-SmartStorage-Code'], f"P-{item['id']}-{user_id}")
+        self.assertEqual(pickup_qr.headers['X-SmartStorage-Code'], f"SS1-P-{order_id}-{user_id}")
         self.assertGreater(len(pickup_qr.data), 500)
         self.assertEqual(self.client.get(f'/loans/{loan_id}/return-qr.png').status_code, 409)
 
-        pickup = self.client.post('/api/locker/scan', json={'code': f"P-{item['id']}-{user_id}"},
+        pickup = self.client.post('/api/locker/scan', json={'code': f"SS1-P-{order_id}-{user_id}"},
                                   headers={'X-Locker-Key': 'locker-test-key'})
         self.assertEqual(pickup.status_code, 200)
         self.assertEqual(pickup.json['status'], 'checked_out')
         return_qr = self.client.get(f'/loans/{loan_id}/return-qr.png')
         self.assertEqual(return_qr.status_code, 200)
-        self.assertEqual(return_qr.headers['X-SmartStorage-Code'], f"R-{item['id']}-{user_id}")
+        self.assertEqual(return_qr.headers['X-SmartStorage-Code'], f"SS1-R-{order_id}-{user_id}")
         self.assertNotEqual(pickup_qr.data, return_qr.data)
-        returned = self.client.post('/api/locker/scan', json={'code': f"R-{item['id']}-{user_id}"},
+        returned = self.client.post('/api/locker/scan', json={'code': f"SS1-R-{order_id}-{user_id}"},
                                     headers={'X-Locker-Key': 'locker-test-key'})
         self.assertEqual(returned.status_code, 200)
         self.assertEqual(returned.json['status'], 'returned')
-        duplicate = self.client.post('/api/locker/scan', json={'code': f"R-{item['id']}-{user_id}"},
+        duplicate = self.client.post('/api/locker/scan', json={'code': f"SS1-R-{order_id}-{user_id}"},
                                      headers={'X-Locker-Key': 'locker-test-key'})
         self.assertEqual(duplicate.status_code, 409)
         with closing(sqlite3.connect(self.database)) as connection:
@@ -137,9 +141,13 @@ class InventoryWorkflowTests(unittest.TestCase):
         response = self.client.post(f"/items/{item['id']}/checkout",
                                     data={'csrf_token': self.csrf(f"/items/{item['id']}"),
                                           'quantity': '1'})
+        self.assertEqual(response.headers['Location'], '/cart')
+        response = self.client.post('/cart/request-checkout',
+                                    data={'csrf_token': self.csrf('/cart')})
         loan_url = response.headers['Location']
-        loan_id = int(loan_url.rsplit('/', 1)[1])
+        order_id = int(loan_url.rsplit('/', 1)[1])
         with closing(sqlite3.connect(self.database)) as connection:
+            loan_id = connection.execute('SELECT id FROM loans WHERE order_id=?', (order_id,)).fetchone()[0]
             student_id = connection.execute(
                 "SELECT id FROM users WHERE principal='local:student'"
             ).fetchone()[0]
@@ -165,7 +173,7 @@ class InventoryWorkflowTests(unittest.TestCase):
                                     data={'csrf_token': token})
         self.assertEqual(selected.status_code, 303)
         self.assertEqual(self.client.get(f'/loans/{loan_id}/dropoff-qr.png').status_code, 409)
-        self.assertIn(b'Confirm manual drop-off', self.client.get(loan_url).data)
+        self.assertIn(b'Confirm manual handoff', self.client.get(loan_url).data)
         token = self.csrf(loan_url)
         confirmed = self.client.post(f'/admin/loans/{loan_id}/confirm-manual-handoff',
                                      data={'csrf_token': token})
@@ -185,13 +193,13 @@ class InventoryWorkflowTests(unittest.TestCase):
         self.client.post('/auth/local/login', data={'csrf_token': token,
                          'username': 'student', 'password': 'prototype-123'})
         page = self.client.get(loan_url).data
-        self.assertIn(b'Return QR code', page)
-        self.assertNotIn(b'Pickup QR code', page)
+        self.assertIn(b'Order return QR code', page)
+        self.assertNotIn(b'Order pickup QR code', page)
         return_qr = self.client.get(f'/loans/{loan_id}/return-qr.png')
         self.assertEqual(return_qr.headers['X-SmartStorage-Code'],
-                         f"R-{item['id']}-{student_id}")
+                         f"SS1-R-{order_id}-{student_id}")
         returned = self.client.post('/api/locker/scan',
-            json={'code': f"R-{item['id']}-{student_id}"},
+            json={'code': f"SS1-R-{order_id}-{student_id}"},
             headers={'X-Locker-Key': 'locker-test-key'})
         self.assertEqual(returned.status_code, 200)
         self.assertEqual(returned.json['status'], 'returned')

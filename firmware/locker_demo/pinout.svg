@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="760"><rect width="1100" height="760" fill="#f5f7fb"/>
+<text x="35" y="58" font-family="Arial" font-size="33" fill="#18283c">Adafruit HUZZAH32 Feather | built-in LED</text>
+<text x="35" y="99" font-family="Arial" font-size="21" fill="#18283c">Top view, antenna up / Micro-USB down. No external wiring required.</text>
+<rect x="100" y="135" width="345" height="535" fill="#183d45"/>
+<rect x="145" y="145" width="255" height="80" fill="#102c33"/>
+<text x="200" y="188" font-family="Arial" font-size="23" fill="#ffffff">ANTENNA</text>
+<rect x="145" y="245" width="255" height="200" fill="#cbd2d7"/>
+<text x="170" y="313" font-family="Arial" font-size="23" fill="#18283c">ESP32-WROOM</text>
+<text x="210" y="358" font-family="Arial" font-size="28" fill="#18283c">32E</text>
+<rect x="115" y="160" width="20" height="430" fill="#111c25"/>
+<rect x="410" y="160" width="20" height="430" fill="#111c25"/>
+<rect x="180" y="485" width="80" height="65" fill="#111c25"/>
+<text x="175" y="573" font-family="Arial" font-size="18" fill="#ffffff">Battery</text>
+<rect x="255" y="610" width="105" height="85" fill="#cbd2d7"/>
+<text x="242" y="726" font-family="Arial" font-size="20" fill="#18283c">Micro-USB</text>
+<rect x="155" y="625" width="22" height="28" fill="#e34d59"/>
+<rect x="380" y="625" width="22" height="28" fill="#d3a952"/>
+<polyline points="166,639 65,639 65,475 32,475" fill="none" stroke="#cf3545" stroke-width="4"/>
+<text x="22" y="453" font-family="Arial" font-size="18" fill="#cf3545">RED LED</text>
+<polyline points="180,639 485,639 485,215 550,215" fill="none" stroke="#cf3545" stroke-width="4"/>
+<text x="565" y="200" font-family="Arial" font-size="27" fill="#b72435">Demo indicator: GPIO13</text>
+<text x="565" y="259" font-family="Arial" font-size="24" fill="#18283c">lock open: red LED ON</text>
+<text x="565" y="304" font-family="Arial" font-size="24" fill="#18283c">lock unopen: red LED OFF</text>
+<text x="565" y="349" font-family="Arial" font-size="24" fill="#18283c">Boot / reset: OFF</text>
+<text x="565" y="426" font-family="Arial" font-size="21" fill="#18283c">CHG light: battery charging indicator</text>
+<text x="565" y="466" font-family="Arial" font-size="21" fill="#18283c">CHG is not controlled by this demo.</text>
+<text x="565" y="536" font-family="Arial" font-size="21" fill="#18283c">The onboard LED resistor is already fitted.</text>
+<text x="565" y="576" font-family="Arial" font-size="21" fill="#18283c">No breadboard or external LED is needed.</text>
+<text x="565" y="678" font-family="Arial" font-size="18" fill="#18283c">Location guide, not a full header pinout.</text>
+</svg>

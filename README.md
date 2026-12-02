@@ -1,5 +1,13 @@
 # 480SmartStorage
 
+## ESP32 USB + PC camera demo
+
+Start the WebApp normally, then double-click `Run-Locker-Demo.cmd`. The PC camera
+scans the current `SS1` order QR codes, the local API processes the order, and the
+USB-connected ESP32 acknowledges a simulated lock decision. The terminal prints
+`lock open` or `lock unopen`. See [USB demo setup and operation](docs/USB_LOCKER_DEMO.md).
+Install optional camera/serial dependencies from `requirements-demo.txt`.
+
 Purdue ENGT 480 equipment lending and smart locker student project.
 This prototype implements English, responsive username/password authentication,
 student equipment browsing and lending, QR pickup credentials, inventory updates,
