@@ -1,17 +1,31 @@
-"""Adafruit HUZZAH32 Feather demo: onboard red LED on GPIO13, active high."""
+"""ESP32 USB locker demo; board-specific indicator settings live in board_config.py."""
 import json
 import sys
 import select
 from machine import Pin
 
 VERSION = "smartstorage-locker-1"
-INDICATOR_PIN = 13
-indicator = Pin(INDICATOR_PIN, Pin.OUT, value=0)
+try:
+    from board_config import BOARD_NAME, INDICATOR_PIN, INDICATOR_ACTIVE_HIGH
+except ImportError:
+    # Preserve the original Feather when uploading this file alone.
+    BOARD_NAME = "Adafruit HUZZAH32 Feather"
+    INDICATOR_PIN = 13
+    INDICATOR_ACTIVE_HIGH = True
+OFF_LEVEL = 0 if INDICATOR_ACTIVE_HIGH else 1
+indicator = (Pin(INDICATOR_PIN, Pin.OUT, value=OFF_LEVEL)
+             if INDICATOR_PIN is not None else None)
+
+
+def set_indicator(on):
+    if indicator is not None:
+        indicator.value((1 - OFF_LEVEL) if on else OFF_LEVEL)
 
 
 def reply(message):
     message["indicator_pin"] = INDICATOR_PIN
-    message["indicator_on"] = bool(indicator.value())
+    message["indicator_on"] = indicator is not None and indicator.value() != OFF_LEVEL
+    message["board"] = BOARD_NAME
     sys.stdout.write(json.dumps(message) + "\n")
 
 
@@ -38,7 +52,7 @@ def run():
         line, buffer = buffer.strip(), ""
         if overflow:
             overflow = False
-            indicator.off()
+            set_indicator(False)
             continue
         if not line:
             continue
@@ -62,17 +76,17 @@ def run():
                 continue
             result = {"id": request_id, "event": "result", "firmware": VERSION,
                       "result": "lock open" if command["allow"] else "lock unopen"}
-            indicator.value(1 if command["allow"] else 0)
+            set_indicator(command["allow"])
             recent.append((request_id, command["allow"], result))
             if len(recent) > 16:
                 recent.pop(0)
             reply(result)
         except (ValueError, TypeError, KeyError):
-            indicator.off()
+            set_indicator(False)
             reply({"event": "error", "result": "lock unopen"})
 
 
 try:
     run()
 finally:
-    indicator.off()
+    set_indicator(False)

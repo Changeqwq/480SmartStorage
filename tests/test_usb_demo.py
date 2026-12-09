@@ -16,6 +16,7 @@ from werkzeug.serving import make_server
 
 from app import create_app
 from scripts.locker_demo import Board, ScanGate, process_code, submit_scan, main
+from firmware.locker_demo.board_config import INDICATOR_PIN
 
 
 class USBBridgeSafetyTests(unittest.TestCase):
@@ -151,7 +152,8 @@ class USBOrderWorkflowTests(unittest.TestCase):
         self.addCleanup(board.close)
         for allow in (True, False):
             reply = board.exchange('decision', allow)
-            self.assertEqual(reply['indicator_pin'], 13)
+            expected_pin = int(os.getenv('LOCKER_TEST_LED_PIN', str(INDICATOR_PIN)))
+            self.assertEqual(reply['indicator_pin'], expected_pin)
             self.assertIs(reply['indicator_on'], allow)
             self.assertIs(board.exchange('ping')['indicator_on'], allow)
         self.workflow(board)

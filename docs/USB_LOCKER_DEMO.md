@@ -3,9 +3,45 @@
 This demo uses the PC camera, the existing local Flask WebApp/SQLite database,
 and an ESP32-WROOM board connected by USB. Wi-Fi is not used. The PC decodes QR
 codes and sends them to the existing authenticated `/api/locker/scan` endpoint.
-ESP32 runs MicroPython and returns a simulated lock result. GPIO13 drives the
-Adafruit HUZZAH32 Feather's built-in red LED; no real lock is driven. The ESP32 does not read the
+ESP32 runs MicroPython and returns a simulated lock result. Board-specific LED
+settings live in `firmware/locker_demo/board_config.py`; no real lock is driven. The ESP32 does not read the
 camera or database directly.
+
+## Current board: 30-pin ESP32 DevKit-style (2026-12-04)
+
+The newly connected board is COM6, CP210x serial `0001`, ESP32-D0WD-V3 revision
+3.1, 4 MiB flash, MAC `a4:f0:0f:61:03:b8`. It supports the same ESP32_GENERIC
+runtime and USB protocol as the original Feather. Exact clone vendor is not
+identifiable from its photo/USB descriptor. Its current LED profile uses GPIO2,
+active high, the common user-LED wiring on this board style. The red power light
+stays on independently; the expected user LED is usually blue. A pin-level
+software check cannot prove the physical LED connection: confirm the visible
+LED during `--device-check`. Change the profile if the clone's wiring differs.
+For this specific connected board, the user visually confirmed GPIO2 blinking
+on 2026-12-04, in addition to software pin-level readback.
+
+Upload BOTH settings and program, then reset (adjust COM port as necessary):
+
+```powershell
+.\.venv\Scripts\python.exe -m mpremote connect COM6 fs cp firmware/locker_demo/board_config.py :board_config.py
+.\.venv\Scripts\python.exe -m mpremote connect COM6 fs cp firmware/locker_demo/main.py :main.py
+.\.venv\Scripts\python.exe -m mpremote connect COM6 reset
+```
+
+To return to the original Feather, upload `firmware/locker_demo/profiles/huzzah32.py`
+as `:board_config.py` instead. `profiles/no_led.py` disables GPIO output entirely.
+The earlier Feather-only LED diagram below applies to that board, not the current
+30-pin USB-C board. The PC auto-detects the sole CP210x board, so WebApp/QR formats
+and the C-key/`--close` operation are unchanged. Hardware tests use the current
+profile; set `LOCKER_TEST_LED_PIN=13` when testing the original Feather.
+
+Installation note for this new board: bulk stub-based flash reads repeatedly
+stalled, and the slow ROM backup attempts were not completed. No complete
+original-firmware backup exists for MAC `a4:f0:0f:61:03:b8`. The demo replaces its
+previous program. The 2026-12-02 backup referenced later is for the old Feather
+and must not be described as this board's original image. This board was erased
+with esptool 5.1.0 and written with `--no-stub --baud 460800 write-flash -z
+--flash-mode dio --flash-size 4MB 0x1000 <firmware.bin>`.
 
 ## Built-in LED indicator (Adafruit HUZZAH32 Feather)
 
