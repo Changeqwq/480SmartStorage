@@ -17,6 +17,7 @@ from onelogin.saml2.auth import OneLogin_Saml2_Auth
 from onelogin.saml2.settings import OneLogin_Saml2_Settings
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from database import connect, initialize_auth_schema
 from inventory import get_dashboard_data, init_inventory_schema, inventory_bp
 
 ROOT = Path(__file__).resolve().parent
@@ -47,6 +48,7 @@ def create_app(test_config=None):
     app.config.update(
         SECRET_KEY=secret,
         DATABASE=str(Path(app.instance_path) / 'smartstorage.sqlite'),
+        DATABASE_URL=os.getenv('DATABASE_URL', '').strip(),
         PUBLIC_BASE_URL=os.getenv('PUBLIC_BASE_URL', 'http://127.0.0.1:5000').rstrip('/'),
         SAML_SETTINGS_PATH=os.getenv('SAML_SETTINGS_PATH', ''),
         ALLOWED_PRINCIPALS=os.getenv('ALLOWED_PRINCIPALS', ''),
@@ -87,9 +89,8 @@ def create_app(test_config=None):
 
     def db():
         if 'db' not in g:
-            g.db = sqlite3.connect(app.config['DATABASE'], timeout=15)
-            g.db.row_factory = sqlite3.Row
-            g.db.execute('PRAGMA foreign_keys=ON')
+            target = app.config['DATABASE_URL'] or app.config['DATABASE']
+            g.db = connect(target)
         return g.db
 
     @app.teardown_appcontext
@@ -99,7 +100,10 @@ def create_app(test_config=None):
             connection.close()
 
     with app.app_context():
-        db().executescript('''
+        if getattr(db(), 'dialect', 'sqlite') == 'mariadb':
+            initialize_auth_schema(db())
+        else:
+            db().executescript('''
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY, principal TEXT UNIQUE NOT NULL,
                 name TEXT NOT NULL, email TEXT NOT NULL,
@@ -116,9 +120,9 @@ def create_app(test_config=None):
             CREATE TABLE IF NOT EXISTS login_attempts (
                 key TEXT PRIMARY KEY, attempts INTEGER NOT NULL, expires INTEGER NOT NULL
             );
-        ''')
-        if 'password_hash' not in {row['name'] for row in db().execute('PRAGMA table_info(users)')}:
-            db().execute('ALTER TABLE users ADD COLUMN password_hash TEXT')
+            ''')
+            if 'password_hash' not in {row['name'] for row in db().execute('PRAGMA table_info(users)')}:
+                db().execute('ALTER TABLE users ADD COLUMN password_hash TEXT')
         init_inventory_schema(db(), app.config['SEED_DEMO_DATA'])
         db().commit()
 
@@ -246,12 +250,16 @@ def create_app(test_config=None):
         connection = db()
         connection.execute('BEGIN IMMEDIATE')
         connection.execute('DELETE FROM login_attempts WHERE expires<=?', (now,))
-        attempt = connection.execute('SELECT attempts FROM login_attempts WHERE key=?', (key,)).fetchone()
+        attempt = connection.execute('SELECT attempts FROM login_attempts WHERE `key`=?', (key,)).fetchone()
         if attempt and attempt['attempts'] >= 10:
             connection.commit()
             return render_template('login.html', error='Too many login attempts. Try again in 10 minutes.'), 429
-        connection.execute('''INSERT INTO login_attempts VALUES (?,1,?)
-            ON CONFLICT(key) DO UPDATE SET attempts=attempts+1''', (key, now + 600))
+        if getattr(connection, 'dialect', 'sqlite') == 'mariadb':
+            connection.execute('''INSERT INTO login_attempts (`key`,attempts,expires) VALUES (?,1,?)
+                ON DUPLICATE KEY UPDATE attempts=attempts+1''', (key, now + 600))
+        else:
+            connection.execute('''INSERT INTO login_attempts VALUES (?,1,?)
+                ON CONFLICT(key) DO UPDATE SET attempts=attempts+1''', (key, now + 600))
         connection.commit()
         user = connection.execute('SELECT * FROM users WHERE principal=? AND active=1',
                                   ('local:' + username,)).fetchone()
@@ -321,8 +329,14 @@ def create_app(test_config=None):
                 return denied()
             connection.execute('DELETE FROM consumed_assertions WHERE expires<?', (int(time.time()),))
             connection.execute('INSERT INTO consumed_assertions VALUES (?,?)', (assertion_id, int(time.time()) + 86400))
-            connection.execute('''INSERT INTO users(principal,name,email) VALUES (?,?,?)
-                ON CONFLICT(principal) DO UPDATE SET name=excluded.name,email=excluded.email''', (principal, name, email))
+            if getattr(connection, 'dialect', 'sqlite') == 'mariadb':
+                connection.execute('''INSERT INTO users(principal,name,email) VALUES (?,?,?)
+                    ON DUPLICATE KEY UPDATE name=VALUES(name),email=VALUES(email)''',
+                                   (principal, name, email))
+            else:
+                connection.execute('''INSERT INTO users(principal,name,email) VALUES (?,?,?)
+                    ON CONFLICT(principal) DO UPDATE SET name=excluded.name,email=excluded.email''',
+                                   (principal, name, email))
             user_id = connection.execute('SELECT id FROM users WHERE principal=?', (principal,)).fetchone()['id']
             connection.execute('UPDATE sessions SET request_id=NULL,relay=NULL WHERE token=?', (g.auth_session['token'],))
             connection.commit()
@@ -394,5 +408,6 @@ if __name__ == '__main__':
     from waitress import serve
     app = create_app()
     port = int(os.getenv('PORT', '5000'))
-    print(f'SmartStorage running at http://127.0.0.1:{port}', flush=True)
-    serve(app, host='127.0.0.1', port=port)
+    host = os.getenv('HOST', '127.0.0.1')
+    print(f'SmartStorage running on {host}:{port}', flush=True)
+    serve(app, host=host, port=port)

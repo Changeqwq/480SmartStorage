@@ -23,6 +23,10 @@ def iso(value):
     return value.isoformat().replace('+00:00', 'Z')
 
 
+def _for_update(connection):
+    return ' FOR UPDATE' if getattr(connection, 'dialect', 'sqlite') == 'mariadb' else ''
+
+
 def _create_lending_tables(connection):
     connection.executescript('''
         CREATE TABLE IF NOT EXISTS orders (
@@ -119,6 +123,92 @@ def _ensure_lending_columns(connection):
 
 def init_inventory_schema(connection, seed_demo_data=True):
     """Create additive prototype tables and migrate existing local data."""
+    if getattr(connection, 'dialect', 'sqlite') == 'mariadb':
+        connection.executescript('''
+            CREATE TABLE IF NOT EXISTS items (
+                id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                sku VARCHAR(40) NOT NULL UNIQUE,
+                name VARCHAR(100) NOT NULL,
+                category VARCHAR(20) NOT NULL,
+                description TEXT NOT NULL,
+                storage_location VARCHAR(120) NOT NULL,
+                quantity_total INTEGER NOT NULL,
+                quantity_available INTEGER NOT NULL,
+                low_stock_threshold INTEGER NOT NULL DEFAULT 1,
+                active TINYINT(1) NOT NULL DEFAULT 1,
+                created_at VARCHAR(32) NOT NULL,
+                CHECK (quantity_available <= quantity_total),
+                INDEX idx_items_name (name)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+            CREATE TABLE IF NOT EXISTS orders (
+                id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                user_id BIGINT NOT NULL,
+                created_at VARCHAR(32) NOT NULL,
+                CONSTRAINT fk_orders_user FOREIGN KEY (user_id) REFERENCES users(id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+            CREATE TABLE IF NOT EXISTS loans (
+                id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                user_id BIGINT NOT NULL,
+                item_id BIGINT NOT NULL,
+                quantity INTEGER NOT NULL CHECK (quantity > 0),
+                status VARCHAR(32) NOT NULL,
+                fulfillment_method VARCHAR(16) NOT NULL DEFAULT 'locker',
+                checked_out_at VARCHAR(32) NOT NULL,
+                manual_selected_at VARCHAR(32),
+                dropoff_confirmed_at VARCHAR(32),
+                dropoff_ta_id BIGINT,
+                picked_up_at VARCHAR(32),
+                due_at VARCHAR(32),
+                returned_at VARCHAR(32),
+                pickup_token VARCHAR(128) NOT NULL UNIQUE,
+                order_id BIGINT,
+                cancelled_at VARCHAR(32),
+                cancelled_by BIGINT,
+                INDEX idx_loans_user_status (user_id, status),
+                INDEX idx_loans_due (status, due_at),
+                INDEX idx_loans_order (order_id, status),
+                CONSTRAINT fk_loans_user FOREIGN KEY (user_id) REFERENCES users(id),
+                CONSTRAINT fk_loans_item FOREIGN KEY (item_id) REFERENCES items(id),
+                CONSTRAINT fk_loans_ta FOREIGN KEY (dropoff_ta_id) REFERENCES users(id),
+                CONSTRAINT fk_loans_order FOREIGN KEY (order_id) REFERENCES orders(id),
+                CONSTRAINT fk_loans_cancelled_by FOREIGN KEY (cancelled_by) REFERENCES users(id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+            CREATE TABLE IF NOT EXISTS transactions (
+                id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                loan_id BIGINT NOT NULL,
+                user_id BIGINT NOT NULL,
+                item_id BIGINT NOT NULL,
+                action VARCHAR(16) NOT NULL,
+                quantity INTEGER NOT NULL CHECK (quantity > 0),
+                created_at VARCHAR(32) NOT NULL,
+                INDEX idx_transactions_created (created_at),
+                CONSTRAINT fk_transactions_loan FOREIGN KEY (loan_id) REFERENCES loans(id),
+                CONSTRAINT fk_transactions_user FOREIGN KEY (user_id) REFERENCES users(id),
+                CONSTRAINT fk_transactions_item FOREIGN KEY (item_id) REFERENCES items(id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+            CREATE TABLE IF NOT EXISTS loan_extension_requests (
+                id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                order_id BIGINT NULL,
+                loan_id BIGINT NULL,
+                user_id BIGINT NOT NULL,
+                scope VARCHAR(12) NOT NULL,
+                status VARCHAR(12) NOT NULL DEFAULT 'pending',
+                requested_at VARCHAR(32) NOT NULL,
+                resolved_at VARCHAR(32),
+                resolved_by BIGINT,
+                INDEX idx_extension_status (status, requested_at),
+                INDEX idx_extension_order (order_id, status),
+                CONSTRAINT fk_extensions_order FOREIGN KEY (order_id) REFERENCES orders(id),
+                CONSTRAINT fk_extensions_loan FOREIGN KEY (loan_id) REFERENCES loans(id),
+                CONSTRAINT fk_extensions_user FOREIGN KEY (user_id) REFERENCES users(id),
+                CONSTRAINT fk_extensions_resolver FOREIGN KEY (resolved_by) REFERENCES users(id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        ''')
+        if seed_demo_data and connection.execute('SELECT COUNT(*) FROM items').fetchone()[0] == 0:
+            _seed_demo_items(connection)
+        connection.commit()
+        return
+
     user_columns = {row['name'] for row in connection.execute('PRAGMA table_info(users)')}
     if 'active' not in user_columns:
         connection.execute('ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1')
@@ -143,33 +233,50 @@ def init_inventory_schema(connection, seed_demo_data=True):
     _create_lending_tables(connection)
     _ensure_lending_columns(connection)
     connection.executescript('''
+        CREATE TABLE IF NOT EXISTS loan_extension_requests (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER REFERENCES orders(id),
+            loan_id INTEGER REFERENCES loans(id),
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            scope TEXT NOT NULL CHECK(scope IN ('order','item')),
+            status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','denied','cancelled')),
+            requested_at TEXT NOT NULL,
+            resolved_at TEXT,
+            resolved_by INTEGER REFERENCES users(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_extension_status ON loan_extension_requests(status, requested_at);
+        CREATE INDEX IF NOT EXISTS idx_extension_order ON loan_extension_requests(order_id, status);
         CREATE INDEX IF NOT EXISTS idx_loans_user_status ON loans(user_id, status);
         CREATE INDEX IF NOT EXISTS idx_loans_due ON loans(status, due_at);
         CREATE INDEX IF NOT EXISTS idx_loans_order ON loans(order_id, status);
         CREATE INDEX IF NOT EXISTS idx_transactions_created ON transactions(created_at);
     ''')
     if seed_demo_data and connection.execute('SELECT COUNT(*) FROM items').fetchone()[0] == 0:
-        created = iso(utc_now())
-        connection.executemany('''
-            INSERT INTO items
-            (sku,name,category,description,storage_location,quantity_total,
-             quantity_available,low_stock_threshold,created_at)
-            VALUES (?,?,?,?,?,?,?,?,?)
-        ''', [
-            ('TOOL-DRILL-01', 'Cordless Drill Kit', 'tool',
-             '18V drill, two batteries, charger, and hard case.', 'Main Storage · Shelf A1', 4, 4, 1, created),
-            ('TOOL-METER-01', 'Digital Multimeter', 'tool',
-             'Auto-ranging meter with probes for electronics troubleshooting.', 'Main Storage · Shelf A2', 8, 8, 2, created),
-            ('TOOL-CALIPER-01', 'Digital Caliper', 'tool',
-             'Stainless steel 150 mm caliper with metric and inch modes.', 'Main Storage · Drawer B3', 6, 6, 2, created),
-            ('COMP-ARDUINO-01', 'Arduino Uno R4 WiFi', 'component',
-             'Microcontroller development board with Wi-Fi and Bluetooth.', 'Main Storage · Bin C4', 10, 10, 2, created),
-            ('COMP-RPI-01', 'Raspberry Pi 5 Kit', 'component',
-             '8 GB board, power supply, case, microSD card, and HDMI cable.', 'Main Storage · Cabinet D2', 3, 3, 1, created),
-            ('CONS-JUMPER-01', 'Jumper Wire Pack', 'consumable',
-             'Mixed male/female Dupont jumper wires, 40 pieces per pack.', 'Main Storage · Bin E1', 20, 20, 5, created),
-        ])
+        _seed_demo_items(connection)
     connection.commit()
+
+
+def _seed_demo_items(connection):
+    created = iso(utc_now())
+    connection.executemany('''
+        INSERT INTO items
+        (sku,name,category,description,storage_location,quantity_total,
+         quantity_available,low_stock_threshold,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?)
+    ''', [
+        ('TOOL-DRILL-01', 'Cordless Drill Kit', 'tool',
+         '18V drill, two batteries, charger, and hard case.', 'Main Storage · Shelf A1', 4, 4, 1, created),
+        ('TOOL-METER-01', 'Digital Multimeter', 'tool',
+         'Auto-ranging meter with probes for electronics troubleshooting.', 'Main Storage · Shelf A2', 8, 8, 2, created),
+        ('TOOL-CALIPER-01', 'Digital Caliper', 'tool',
+         'Stainless steel 150 mm caliper with metric and inch modes.', 'Main Storage · Drawer B3', 6, 6, 2, created),
+        ('COMP-ARDUINO-01', 'Arduino Uno R4 WiFi', 'component',
+         'Microcontroller development board with Wi-Fi and Bluetooth.', 'Main Storage · Bin C4', 10, 10, 2, created),
+        ('COMP-RPI-01', 'Raspberry Pi 5 Kit', 'component',
+         '8 GB board, power supply, case, microSD card, and HDMI cable.', 'Main Storage · Cabinet D2', 3, 3, 1, created),
+        ('CONS-JUMPER-01', 'Jumper Wire Pack', 'consumable',
+         'Mixed male/female Dupont jumper wires, 40 pieces per pack.', 'Main Storage · Bin E1', 20, 20, 5, created),
+    ])
 
 
 def login_required(view):
@@ -213,11 +320,16 @@ def group_order_rows(rows):
             item['cancelled_at'] = row['cancelled_at']
         grouped[key]['items'].append(item)
         grouped[key]['quantity'] += row['quantity']
+        if 'due_at' in keys and row['due_at']:
+            grouped[key].setdefault('_due_dates', []).append(row['due_at'])
     result = list(grouped.values())
     for entry in result:
         entry['item_count'] = len(entry['items'])
         entry['summary'] = ', '.join(
             f"{item['item_name']} × {item['quantity']}" for item in entry['items'])
+        due_dates = entry.pop('_due_dates', [])
+        if due_dates:
+            entry['due_at'] = min(due_dates)
         if 'cancelled_at' in entry and all(item.get('cancelled_at') for item in entry['items']):
             entry['status'] = 'cancelled'
     return result
@@ -239,6 +351,12 @@ def get_dashboard_data(connection, user):
             JOIN items i ON i.id=t.item_id JOIN users u ON u.id=t.user_id
             ORDER BY t.created_at DESC
         ''').fetchall())[:5]
+        extension_requests = connection.execute('''
+            SELECT r.*,u.name AS user_name,l.item_id,i.name AS item_name
+            FROM loan_extension_requests r JOIN users u ON u.id=r.user_id
+            LEFT JOIN loans l ON l.id=r.loan_id LEFT JOIN items i ON i.id=l.item_id
+            WHERE r.status='pending' ORDER BY r.requested_at
+        ''').fetchall()
         return {
             'active_items': connection.execute('SELECT COUNT(*) FROM items WHERE active=1').fetchone()[0],
             'units_out': connection.execute(
@@ -247,6 +365,7 @@ def get_dashboard_data(connection, user):
             'low_stock': connection.execute('SELECT COUNT(*) FROM items WHERE active=1 AND quantity_available<=low_stock_threshold').fetchone()[0],
             'overdue': connection.execute("SELECT COUNT(DISTINCT COALESCE(order_id,-id)) FROM loans WHERE status='checked_out' AND due_at<?", (iso(utc_now()),)).fetchone()[0],
             'pending_dropoffs': pending_dropoffs,
+            'extension_requests': extension_requests,
             'ready_pickups': connection.execute(
                 "SELECT COUNT(DISTINCT COALESCE(order_id,-id)) FROM loans WHERE status='ready_for_pickup'"
             ).fetchone()[0],
@@ -259,8 +378,15 @@ def get_dashboard_data(connection, user):
             ORDER BY CASE l.status WHEN 'ready_for_pickup' THEN 0
                      WHEN 'awaiting_dropoff' THEN 1 ELSE 2 END, l.checked_out_at DESC
         ''', (user['id'],)).fetchall()
+    overdue_rows = connection.execute('''
+        SELECT l.*,i.name AS item_name,i.sku,i.storage_location
+        FROM loans l JOIN items i ON i.id=l.item_id
+        WHERE l.user_id=? AND l.status='checked_out' AND l.due_at<?
+        ORDER BY l.due_at
+    ''', (user['id'], iso(utc_now()))).fetchall()
     return {
         'active_loans': group_order_rows(active_loans),
+        'overdue_orders': group_order_rows(overdue_rows),
         'recent_items': connection.execute('''
             SELECT * FROM items WHERE active=1 ORDER BY created_at DESC, name LIMIT 3
         ''').fetchall(),
@@ -320,6 +446,11 @@ def item_detail(item_id):
 @inventory_bp.post('/items/<int:item_id>/checkout')
 @login_required
 def checkout_item(item_id):
+    if g.user['role'] == 'student' and g.db.execute(
+            "SELECT 1 FROM loans WHERE user_id=? AND status='checked_out' AND due_at<? LIMIT 1",
+            (g.user['id'], iso(utc_now()))).fetchone():
+        flash('Return your overdue equipment or wait for a TA to approve your extension before requesting more items.', 'error')
+        return redirect(url_for('dashboard'))
     try:
         quantity = int(request.form.get('quantity', '1'))
     except ValueError:
@@ -393,13 +524,20 @@ def request_cart_checkout():
     connection = g.db
     try:
         connection.execute('BEGIN IMMEDIATE')
+        if g.user['role'] == 'student' and connection.execute(
+                "SELECT 1 FROM loans WHERE user_id=? AND status='checked_out' AND due_at<? LIMIT 1",
+                (g.user['id'], iso(utc_now()))).fetchone():
+            connection.rollback()
+            flash('Return your overdue equipment or wait for a TA to approve your extension before requesting more items.', 'error')
+            return redirect(url_for('inventory.cart'))
         normalized = []
-        for raw_id, raw_quantity in cart_data.items():
+        for raw_id, raw_quantity in sorted(cart_data.items(), key=lambda pair: int(pair[0])):
             if not str(raw_id).isdigit():
                 raise ValueError
             item_id, quantity = int(raw_id), int(raw_quantity)
-            item = connection.execute('SELECT * FROM items WHERE id=? AND active=1', (item_id,)).fetchone()
-            active_loan = connection.execute("SELECT 1 FROM loans WHERE user_id=? AND item_id=? AND status!='returned'",
+            item = connection.execute('SELECT * FROM items WHERE id=? AND active=1' + _for_update(connection),
+                                      (item_id,)).fetchone()
+            active_loan = connection.execute("SELECT 1 FROM loans WHERE user_id=? AND item_id=? AND status!='returned'" + _for_update(connection),
                                              (g.user['id'], item_id)).fetchone()
             if not item or quantity < 1 or quantity > 20 or quantity > item['quantity_available'] or active_loan:
                 raise ValueError
@@ -443,8 +581,24 @@ def permitted_order(order_id):
 @login_required
 def order_detail(order_id):
     order, items = permitted_order(order_id)
+    extension_requests = g.db.execute('''
+        SELECT r.*,i.name AS item_name FROM loan_extension_requests r
+        LEFT JOIN loans l ON l.id=r.loan_id LEFT JOIN items i ON i.id=l.item_id
+        WHERE r.order_id=? ORDER BY r.requested_at DESC
+    ''', (order_id,)).fetchall()
+    pending_extension_order = any(row['status'] == 'pending' and row['scope'] == 'order'
+                                  for row in extension_requests)
+    pending_extension_loan_ids = {row['loan_id'] for row in extension_requests
+                                  if row['status'] == 'pending' and row['scope'] == 'item'}
+    has_pending_extension = any(row['status'] == 'pending' for row in extension_requests)
+    overdue_items = {item['id'] for item in items if item['status'] == 'checked_out'
+                     and item['due_at'] and item['due_at'] < iso(utc_now())}
     return render_template('order_detail.html', order=order, items=items,
-                           now=iso(utc_now()), is_staff=g.user['role'] == 'ta')
+                           now=iso(utc_now()), is_staff=g.user['role'] == 'ta',
+                           extension_requests=extension_requests, overdue_items=overdue_items,
+                           pending_extension_order=pending_extension_order,
+                           pending_extension_loan_ids=pending_extension_loan_ids,
+                           has_pending_extension=has_pending_extension)
 
 
 @inventory_bp.get('/loans')
@@ -472,7 +626,8 @@ def loans():
         group['quantity'] = sum(item['quantity'] for item in items)
         group['status'] = ('cancelled' if all(item['cancelled_at'] for item in items)
                            else next(iter(statuses)) if len(statuses) == 1 else 'in_progress')
-        group['due_at'] = next((item['due_at'] for item in items if item['due_at']), None)
+        due_dates = [item['due_at'] for item in items if item['due_at']]
+        group['due_at'] = min(due_dates) if due_dates else None
         group['cancelled_at'] = next((item['cancelled_at'] for item in items if item['cancelled_at']), None)
         group['returned_at'] = next((item['returned_at'] for item in items if item['returned_at']), None) \
             if group['status'] == 'returned' else None
@@ -504,7 +659,10 @@ def loan_detail(loan_id):
     loan = permitted_loan(loan_id)
     if loan['order_id']:
         return redirect(url_for('inventory.order_detail', order_id=loan['order_id']))
-    return render_template('loan_detail.html', loan=loan, now=iso(utc_now()))
+    extension_requests = g.db.execute('''SELECT * FROM loan_extension_requests
+                                         WHERE loan_id=? ORDER BY requested_at DESC''', (loan_id,)).fetchall()
+    return render_template('loan_detail.html', loan=loan, now=iso(utc_now()),
+                           extension_requests=extension_requests)
 
 
 def locker_code(action, item_id, user_id, ta_id=None):
@@ -599,7 +757,8 @@ def process_locker_scan(connection, code):
                 'P': ('ready_for_pickup', 'checked_out'),
                 'R': ('checked_out', 'returned'),
             }[action]
-            loans = connection.execute('''SELECT * FROM loans WHERE order_id=? AND user_id=? ORDER BY id''',
+            loans = connection.execute('''SELECT * FROM loans WHERE order_id=? AND user_id=? ORDER BY id''' +
+                                       _for_update(connection),
                                        (order_id, user_id)).fetchall()
             if not loans or any(loan['status'] != required or
                                 (action == 'D' and loan['fulfillment_method'] != 'locker') for loan in loans):
@@ -648,13 +807,13 @@ def process_locker_scan(connection, code):
                 WHERE item_id=? AND user_id=? AND status='awaiting_dropoff'
                       AND fulfillment_method='locker'
                 ORDER BY id DESC LIMIT 1
-            ''', (item_id, user_id)).fetchone()
+            ''' + _for_update(connection), (item_id, user_id)).fetchone()
         else:
             required_status = 'ready_for_pickup' if action == 'P' else 'checked_out'
             loan = connection.execute('''
                 SELECT * FROM loans WHERE item_id=? AND user_id=? AND status=?
                 ORDER BY id DESC LIMIT 1
-            ''', (item_id, user_id, required_status)).fetchone()
+            ''' + _for_update(connection), (item_id, user_id, required_status)).fetchone()
         if not loan:
             connection.rollback()
             expected = {'D': 'waiting for locker drop-off', 'P': 'ready for pickup',
@@ -715,11 +874,11 @@ def select_manual_checkout(loan_id):
     connection = g.db
     try:
         connection.execute('BEGIN IMMEDIATE')
-        loan = connection.execute('SELECT * FROM loans WHERE id=?', (loan_id,)).fetchone()
+        loan = connection.execute('SELECT * FROM loans WHERE id=?' + _for_update(connection), (loan_id,)).fetchone()
         if not loan:
             connection.rollback()
             abort(404)
-        order_loans = (connection.execute('SELECT * FROM loans WHERE order_id=?', (loan['order_id'],)).fetchall()
+        order_loans = (connection.execute('SELECT * FROM loans WHERE order_id=?' + _for_update(connection), (loan['order_id'],)).fetchall()
                        if loan['order_id'] else [loan])
         if any(row['status'] != 'awaiting_dropoff' or row['fulfillment_method'] != 'locker' for row in order_loans):
             connection.rollback()
@@ -738,21 +897,24 @@ def select_manual_checkout(loan_id):
 
 
 @inventory_bp.post('/admin/loans/<int:loan_id>/cancel')
-@staff_required
+@login_required
 def cancel_checkout_request(loan_id):
     connection = g.db
     try:
         connection.execute('BEGIN IMMEDIATE')
-        loan = connection.execute('SELECT * FROM loans WHERE id=?', (loan_id,)).fetchone()
+        loan = connection.execute('SELECT * FROM loans WHERE id=?' + _for_update(connection), (loan_id,)).fetchone()
         if not loan:
             connection.rollback()
             abort(404)
-        order_loans = (connection.execute('SELECT * FROM loans WHERE order_id=?', (loan['order_id'],)).fetchall()
+        if loan['user_id'] != g.user['id'] and g.user['role'] != 'ta':
+            connection.rollback()
+            abort(403)
+        order_loans = (connection.execute('SELECT * FROM loans WHERE order_id=?' + _for_update(connection), (loan['order_id'],)).fetchall()
                        if loan['order_id'] else [loan])
         if any(row['status'] != 'awaiting_dropoff' or row['cancelled_at'] for row in order_loans):
             connection.rollback()
             flash('Only a request that is still waiting for TA handoff can be cancelled.', 'error')
-            return redirect(url_for('inventory.loan_detail', loan_id=loan_id))
+            return redirect(url_for('inventory.order_detail', order_id=loan['order_id']) if loan['order_id'] else url_for('inventory.loan_detail', loan_id=loan_id))
         now = iso(utc_now())
         for order_loan in order_loans:
             connection.execute('UPDATE items SET quantity_available=quantity_available+? WHERE id=?',
@@ -764,7 +926,118 @@ def cancel_checkout_request(loan_id):
         connection.rollback()
         raise
     flash('Checkout request cancelled and reserved inventory restored.', 'success')
-    return redirect(url_for('inventory.loan_detail', loan_id=loan_id), code=303)
+    return redirect(url_for('inventory.order_detail', order_id=loan['order_id']) if loan['order_id'] else url_for('inventory.loan_detail', loan_id=loan_id), code=303)
+
+
+def _create_extension_request(order_id=None, loan_id=None):
+    if g.user['role'] != 'student':
+        abort(403)
+    if order_id:
+        order, items = permitted_order(order_id)
+        if order['user_id'] != g.user['id']:
+            abort(403)
+        scope = request.form.get('scope', 'order')
+        if scope == 'order':
+            targets = [item for item in items if item['status'] == 'checked_out']
+            overdue = [item for item in targets if item['due_at'] and item['due_at'] < iso(utc_now())]
+            target_loan_id = None
+        elif scope == 'item':
+            try:
+                target_loan_id = int(request.form.get('loan_id', ''))
+            except ValueError:
+                abort(400)
+            targets = [item for item in items if item['id'] == target_loan_id
+                       and item['status'] == 'checked_out']
+            overdue = [item for item in targets if item['due_at'] and item['due_at'] < iso(utc_now())]
+        else:
+            abort(400)
+        redirect_to = url_for('inventory.order_detail', order_id=order_id)
+    else:
+        loan = permitted_loan(loan_id)
+        scope = 'item'
+        target_loan_id = loan_id
+        targets = [loan] if loan['status'] == 'checked_out' else []
+        overdue = [loan] if targets and loan['due_at'] and loan['due_at'] < iso(utc_now()) else []
+        order_id = None
+        redirect_to = url_for('inventory.loan_detail', loan_id=loan_id)
+    if not overdue:
+        flash('An extension can be requested only for an overdue item that is still checked out.', 'error')
+        return redirect(redirect_to)
+    pending_sql = "SELECT 1 FROM loan_extension_requests WHERE status='pending' AND "
+    if scope == 'order':
+        pending = g.db.execute(pending_sql + 'order_id=?', (order_id,)).fetchone()
+    else:
+        pending = g.db.execute(pending_sql + '(loan_id=? OR (order_id=? AND scope=\'order\'))',
+                                (target_loan_id, order_id)).fetchone() if order_id else g.db.execute(
+                                    pending_sql + 'loan_id=?', (target_loan_id,)).fetchone()
+    if pending:
+        flash('An extension request for this item or order is already waiting for a TA.', 'error')
+        return redirect(redirect_to)
+    g.db.execute('''INSERT INTO loan_extension_requests
+                    (order_id,loan_id,user_id,scope,status,requested_at)
+                    VALUES (?,?,?,?,'pending',?)''',
+                 (order_id, target_loan_id, g.user['id'], scope, iso(utc_now())))
+    g.db.commit()
+    flash('Your 7-day extension request was sent to a TA.', 'success')
+    return redirect(redirect_to, code=303)
+
+
+@inventory_bp.post('/orders/<int:order_id>/extensions')
+@login_required
+def request_order_extension(order_id):
+    return _create_extension_request(order_id=order_id)
+
+
+@inventory_bp.post('/loans/<int:loan_id>/extensions')
+@login_required
+def request_loan_extension(loan_id):
+    return _create_extension_request(loan_id=loan_id)
+
+
+@inventory_bp.post('/admin/extension-requests/<int:request_id>/<decision>')
+@staff_required
+def resolve_extension_request(request_id, decision):
+    if decision not in {'approve', 'deny'}:
+        abort(404)
+    connection = g.db
+    try:
+        connection.execute('BEGIN IMMEDIATE')
+        extension = connection.execute('SELECT * FROM loan_extension_requests WHERE id=?' + _for_update(connection),
+                                       (request_id,)).fetchone()
+        if not extension:
+            connection.rollback()
+            abort(404)
+        if extension['status'] != 'pending':
+            connection.rollback()
+            flash('That extension request has already been handled.', 'error')
+            return redirect(url_for('inventory.admin_dashboard'))
+        if decision == 'approve':
+            if extension['scope'] == 'order':
+                targets = connection.execute("SELECT id FROM loans WHERE order_id=? AND status='checked_out'" + _for_update(connection),
+                                             (extension['order_id'],)).fetchall()
+            else:
+                targets = connection.execute("SELECT id FROM loans WHERE id=? AND status='checked_out'" + _for_update(connection),
+                                             (extension['loan_id'],)).fetchall()
+            if not targets:
+                connection.execute("UPDATE loan_extension_requests SET status='cancelled',resolved_at=?,resolved_by=? WHERE id=?",
+                                   (iso(utc_now()), g.user['id'], request_id))
+                connection.commit()
+                flash('The loan was already returned, so that extension request was closed.', 'error')
+                return redirect(url_for('inventory.admin_dashboard'))
+            new_due = iso(utc_now() + timedelta(days=7))
+            connection.executemany('UPDATE loans SET due_at=? WHERE id=?',
+                                   [(new_due, target['id']) for target in targets])
+            status = 'approved'
+        else:
+            status = 'denied'
+        connection.execute('UPDATE loan_extension_requests SET status=?,resolved_at=?,resolved_by=? WHERE id=?',
+                           (status, iso(utc_now()), g.user['id'], request_id))
+        connection.commit()
+    except sqlite3.Error:
+        connection.rollback()
+        raise
+    flash('Extension approved for 7 days.' if decision == 'approve' else 'Extension request denied.', 'success')
+    return redirect(url_for('inventory.admin_dashboard'), code=303)
 
 
 @inventory_bp.post('/admin/loans/<int:loan_id>/confirm-manual-handoff')
@@ -773,11 +1046,11 @@ def confirm_manual_handoff(loan_id):
     connection = g.db
     try:
         connection.execute('BEGIN IMMEDIATE')
-        loan = connection.execute('SELECT * FROM loans WHERE id=?', (loan_id,)).fetchone()
+        loan = connection.execute('SELECT * FROM loans WHERE id=?' + _for_update(connection), (loan_id,)).fetchone()
         if not loan:
             connection.rollback()
             abort(404)
-        order_loans = (connection.execute('SELECT * FROM loans WHERE order_id=?', (loan['order_id'],)).fetchall()
+        order_loans = (connection.execute('SELECT * FROM loans WHERE order_id=?' + _for_update(connection), (loan['order_id'],)).fetchall()
                        if loan['order_id'] else [loan])
         if any(row['status'] != 'awaiting_dropoff' or row['fulfillment_method'] != 'manual' for row in order_loans):
             connection.rollback()

@@ -1,41 +1,53 @@
-# Database plan
+# Database configuration and migration
 
-## Prototype database
+## Local development
 
-SmartStorage currently uses SQLite because the prototype must run on one laptop
-without a separate database server. The database is created at
-`instance/smartstorage.sqlite`, which is excluded from Git.
+SQLite remains the default for a quick local run. Its file is
+`instance/smartstorage.sqlite`, which is ignored by Git. The database schema is
+created automatically when the app starts.
 
-The normalized application tables are:
+## Hosted MariaDB
 
-- `users`: authentication identity, hashed local password, role, and active state
-- `items`: inventory details, location, total quantity, available quantity, and alert threshold
-- `loans`: one checkout lifecycle, due date, status, and opaque pickup token
-- `transactions`: immutable checkout and return audit records
-- `sessions`: revocable server-side application sessions
+Install the project's Python dependencies, including MariaDB Connector/Python,
+then set `DATABASE_URL` in the host's environment or secret settings:
 
-Checkout and return use `BEGIN IMMEDIATE` so quantity validation and updates occur
-inside one write transaction. A repeated return does not increment inventory twice.
+```text
+DATABASE_URL=mariadb://APP_USER:APP_PASSWORD@DB_HOST:3306/APP_DATABASE
+```
 
-## MariaDB migration
+The app creates the MariaDB tables on startup and seeds the six demonstration
+items when the inventory table is empty. Keep this URL private; never put the real
+password in Git or a shared `.env.example`. The database user should have access
+only to this application's database.
 
-The linked `mariadb` Python package is a database driver. Installing it does not
-convert SQLite SQL or create a server. Move to MariaDB only when the project has a
-managed server, credentials, backup policy, and a deployment environment.
+SQLite stays in use whenever `DATABASE_URL` is blank. MariaDB is selected for
+`mariadb://` URLs; `mysql://` URLs are also accepted by the connector for compatible
+managed services. Both modes use the same application routes and templates.
 
-Required adapter work:
+The MariaDB adapter uses InnoDB transactions and row locks for cart checkout,
+locker scans, manual handoffs, and cancellations. It keeps SQL parameters bound
+through MariaDB Connector/Python. Hosted MariaDB must accept TLS connections when
+the provider requires TLS; include its TLS options in the provider-issued URL or
+connection settings. Verify the provider's certificate instructions before use.
 
-1. Move connection creation behind a database module and choose the backend from
-   a server-side `DATABASE_URL` or equivalent settings.
-2. Replace SQLite `?` parameters with the driver's parameter convention.
-3. Replace SQLite-only statements such as `PRAGMA`, `BEGIN IMMEDIATE`, and
-   `INSERT ... ON CONFLICT` with MariaDB equivalents.
-4. Create versioned schema migrations rather than running additive startup SQL.
-5. Implement checkout and return with a transaction plus `SELECT ... FOR UPDATE`
-   on the item and loan rows.
-6. Store database credentials only in deployment secrets, never in Git or `.env.example`.
-7. Test concurrent checkout, deadlock retries, connection loss, backups, restores,
-   and migration rollback before a pilot.
+## Moving the current SQLite data
 
-Keep SQLite for classroom demos until those operational requirements exist. The
-business tables and foreign-key relationships are already shaped for migration.
+Setting `DATABASE_URL` does not copy the existing SQLite users, passwords, roles,
+orders, or inventory. It creates or opens the MariaDB schema instead. Treat this
+as a fresh database unless the project team separately exports and imports its
+data. Do not upload the local SQLite file or seed real student data into a public
+demonstration deployment.
+
+## Schema and reliability
+
+The database tables are:
+
+- `users`, `sessions`, `consumed_assertions`, and `login_attempts` for accounts
+  and authentication state
+- `items` for stock and catalog data
+- `orders` for each cart submission
+- `loans` for each item and quantity in an order
+- `transactions` for item-level checkout, handoff, pickup, and return history
+
+For a pilot, plan regular backups and confirm that a backup can be restored. A
+free development database tier is not a substitute for a tested recovery plan.

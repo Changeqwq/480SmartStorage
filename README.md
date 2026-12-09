@@ -67,8 +67,10 @@ If `.env` already exists, keep it instead of copying over it.
 
 The initial development secret is generated once in ignored `instance/secret.key`.
 In deployment, set a strong `SECRET_KEY` through server environment variables.
-Database and session data are in ignored `instance/smartstorage.sqlite`.
-Six demonstration inventory items are created when the database is empty.
+SQLite data is stored in ignored `instance/smartstorage.sqlite` by default. Set
+`DATABASE_URL` to a MariaDB connection URL to use MariaDB instead. The MariaDB
+schema is created automatically on first startup. Six demonstration inventory
+items are created when the selected database has no items.
 
 ## Developer commands
 
@@ -190,8 +192,8 @@ Common responses:
 
 ## Deployment boundary
 
-`app.py` runs Waitress on loopback. Deploy behind an HTTPS reverse proxy forwarding
-to `127.0.0.1:5000`. Set `PUBLIC_BASE_URL` to the exact registered HTTPS origin.
+`app.py` runs Waitress. Local runs bind to loopback; hosted runs should set `HOST=0.0.0.0`
+and use the host-provided `PORT`. Set `PUBLIC_BASE_URL` to the exact registered HTTPS origin.
 The SAML validator uses that canonical origin instead of trusting forwarded headers.
 The app must be hosted at the root of that origin, not a URL subpath. In SSO mode,
 session cookies use `Secure`, `HttpOnly`, and `SameSite=None` to support the IdP's
@@ -209,11 +211,12 @@ Local accounts have no access to future SSO accounts, even with matching names.
 Set `LOCAL_AUTH_ENABLED=false` to disable registration and local login once you
 switch to the approved SSO integration.
 
-SQLite is the default database for the local prototype. The schema separates users,
-items, loans, and immutable transaction records so it can later move to MariaDB.
-The current code uses SQLite transactions and SQL syntax and must not be pointed at
-MariaDB without the adapter work described in [Database migration](docs/DATABASE.md).
-Installing the `mariadb` driver alone does not make the application compatible.
+SQLite remains the default for local development. MariaDB is supported for hosted
+deployments by setting `DATABASE_URL` in the hosting provider's secret settings,
+for example `mariadb://USER:PASSWORD@HOST:3306/DATABASE`. Do not commit a real
+connection URL. The server creates the MariaDB schema at startup and uses row locks
+for checkout and order scans. Existing SQLite data is not copied automatically;
+see [Database configuration and migration](docs/DATABASE.md).
 
 The hardware boundary and proposed locker gateway contract are documented in
 [Hardware integration](docs/HARDWARE_INTEGRATION.md). The web backend will authorize
@@ -229,12 +232,13 @@ must be tested with the approved non-production IdP application.
 
 ```text
 app.py                     Authentication, sessions, and application setup
+database.py                SQLite and MariaDB connection adapters
 inventory.py               Catalog, lending, QR, alerts, and staff workflows
 templates/                 Responsive student and TA/Admin pages
 static/styles.css          Responsive interface; no external assets
 saml/settings.example.json Deployment configuration template
 docs/PURDUE_SSO_SETUP.md    Purdue IT request and acceptance checklist
-docs/DATABASE.md            MariaDB migration boundary
+docs/DATABASE.md            Database configuration and migration notes
 docs/HARDWARE_INTEGRATION.md Future locker gateway contract
 tests/                     Authentication, authorization, and lending tests
 ```

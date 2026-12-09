@@ -49,13 +49,15 @@
       <div class="notice"><strong>Waiting for TA locker drop-off</strong><br>{% if is_staff %}Scan the TA-only drop-off QR at the locker, or select manual checkout below.{% else %}The pickup QR will appear after a TA scans their drop-off QR at the locker.{% endif %}</div>
       {% endif %}
 
-      {% if is_staff and loan['status']=='awaiting_dropoff' %}
+      {% if loan['status']=='awaiting_dropoff' %}
       <div class="fulfillment-actions">
-        {% if not is_manual %}<form method="post" action="{{ url_for('inventory.select_manual_checkout', loan_id=loan['id']) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="secondary-button" type="submit">Select manual checkout</button></form>
-        {% else %}<form method="post" action="{{ url_for('inventory.confirm_manual_handoff', loan_id=loan['id']) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="primary-button" type="submit">Confirm manual drop-off</button></form>{% endif %}
+        {% if is_staff %}{% if not is_manual %}<form method="post" action="{{ url_for('inventory.select_manual_checkout', loan_id=loan['id']) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="secondary-button" type="submit">Select manual checkout</button></form>
+        {% else %}<form method="post" action="{{ url_for('inventory.confirm_manual_handoff', loan_id=loan['id']) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="primary-button" type="submit">Confirm manual drop-off</button></form>{% endif %}{% endif %}
         <form method="post" action="{{ url_for('inventory.cancel_checkout_request', loan_id=loan['id']) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="danger-button" type="submit">Cancel request</button></form>
       </div>
       {% endif %}
+      {% if not is_staff and loan['status']=='checked_out' and loan['due_at'] and loan['due_at'] < now %}<form class="extension-form" method="post" action="{{ url_for('inventory.request_loan_extension', loan_id=loan['id']) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="secondary-button" type="submit">Request 7-day extension</button></form>{% endif %}
+      {% if extension_requests %}<div class="extension-history"><strong>Extension requests</strong>{% for extension in extension_requests %}<p>{{ extension['status']|title }} · {{ extension['requested_at'][:10] }}</p>{% endfor %}</div>{% endif %}
     </div>
 
     <div class="qr-panel">
